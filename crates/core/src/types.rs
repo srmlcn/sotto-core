@@ -1,6 +1,8 @@
 //! Plain data types the facade hands to UIs. Everything here is serializable so the
 //! desktop shell (Tauri) and later the uniffi bindings can pass it across unchanged.
-//! None of these types carry key material.
+//! None of these types carry key material, with one exception: [`NewIdentity`]
+//! serializes the recovery phrase in full so the UI can show it once. UIs must never
+//! log, persist or cache it.
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +52,9 @@ pub enum IdentityState {
 }
 
 /// Returned once, on identity creation. The phrase is shown to the user and then dropped.
+///
+/// `Debug` is redacted, but `Serialize` includes `recovery_phrase`: the serialized value
+/// is the root secret. Never log, persist or cache it.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewIdentity {

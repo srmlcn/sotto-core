@@ -5,8 +5,9 @@
 //! and [`Core::features`] reports the status of every planned feature so the app's
 //! Project status screen is always accurate.
 //!
-//! All cryptography will live in the client crates behind this facade. Nothing in this
-//! crate's public types carries key material, and secret-bearing types redact `Debug`.
+//! All cryptography will live in the client crates behind this facade. The public types
+//! carry no key material except [`types::NewIdentity`], which serializes the recovery
+//! phrase so the UI can show it once. Secret-bearing types redact `Debug`.
 
 mod core;
 mod error;
