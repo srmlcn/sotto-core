@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core"]
+members = ["crates/core", "crates/identity"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,3 +15,11 @@ missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Argon2id at its real cost is painfully slow unoptimized; keep tests and debug builds
+# of the app usable.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

@@ -1,11 +1,14 @@
 //! The facade. Every UI (desktop today, iOS / Android over `ffi` later) calls these
-//! methods and nothing else. Milestone 1 ships the full surface with stub bodies; each
+//! methods and nothing else. Milestone 1 shipped the full surface with stub bodies; each
 //! later milestone replaces stubs with real code behind the same signatures, so UIs
-//! never need rewiring.
+//! rarely need rewiring. Milestone 2 made the identity calls real.
 
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::sync::broadcast;
+use sotto_identity::vault::{self, KdfCost, VaultContents};
+use sotto_identity::{DeviceKey, RecoveryPhrase};
+use tokio::sync::{broadcast, Mutex};
 
 use crate::error::{CoreError, Result};
 use crate::features::{all_features, Feature, FeatureInfo};
@@ -14,11 +17,34 @@ use crate::types::*;
 /// Capacity of the event channel each subscriber gets before it starts lagging.
 const EVENT_CAPACITY: usize = 256;
 
+/// The identity vault inside `data_dir`.
+const VAULT_FILE: &str = "identity.vault";
+
+/// Shortest passphrase the passphrase tier accepts.
+pub const MIN_PASSPHRASE_CHARS: usize = 8;
+
+/// How many words the confirmation quiz asks for.
+const QUIZ_WORDS: usize = 3;
+
 /// Configuration the host app passes at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreConfig {
-    /// Where the encrypted local database and caches live.
+    /// Where the identity vault, encrypted local database and caches live.
     pub data_dir: PathBuf,
+    /// Shown in the device list, e.g. the computer's name.
+    pub device_name: String,
+    /// Argon2id cost for the passphrase tier. Leave at the default outside tests.
+    pub kdf_cost: KdfCost,
+}
+
+impl CoreConfig {
+    pub fn new(data_dir: impl Into<PathBuf>, device_name: impl Into<String>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            device_name: device_name.into(),
+            kdf_cost: KdfCost::default(),
+        }
+    }
 }
 
 /// Handle to the client core. Cheap to share behind an `Arc`; all methods take `&self`.
@@ -26,16 +52,99 @@ pub struct CoreConfig {
 pub struct Core {
     config: CoreConfig,
     events: broadcast::Sender<CoreEvent>,
+    /// Identity operations are serialized: one create / confirm / restore / unlock at a time.
+    session: Mutex<Session>,
+}
+
+/// What the core holds in memory. Whether an identity exists on disk is read from the
+/// vault file, never cached, so deleting app data is always reflected.
+#[derive(Debug)]
+enum Session {
+    /// Nothing decrypted in memory (no identity, or locked).
+    Empty,
+    /// Created and shown, waiting for the confirmation quiz. Nothing on disk yet.
+    Pending(Box<Pending>),
+    Unlocked(Box<Unlocked>),
+}
+
+#[derive(Debug)]
+struct Pending {
+    phrase: RecoveryPhrase,
+    positions: Vec<u8>,
+    passphrase: Passphrase,
+    contents: VaultContents,
+}
+
+#[derive(Debug)]
+struct Unlocked {
+    contents: VaultContents,
+    safety_number: String,
+}
+
+impl Unlocked {
+    fn new(contents: VaultContents) -> Self {
+        let safety_number = contents.account_key.safety_number();
+        Self {
+            contents,
+            safety_number,
+        }
+    }
+
+    fn profile(&self) -> Profile {
+        Profile {
+            account: AccountId::new(self.contents.account_key.account_id()),
+            username: None,
+            safety_number: self.safety_number.clone(),
+        }
+    }
+
+    fn device(&self) -> Device {
+        Device {
+            id: DeviceId::new(self.contents.device_key.public().id()),
+            name: self.contents.device_name.clone(),
+            keystore: KeystoreKind::Passphrase,
+            this_device: true,
+            added_at_ms: self.contents.certificate.issued_at_ms,
+        }
+    }
 }
 
 fn stub<T>(feature: Feature, operation: &'static str) -> Result<T> {
     Err(CoreError::not_implemented(feature, operation))
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// `QUIZ_WORDS` distinct 1-based positions in the phrase, ascending.
+fn quiz_positions() -> Result<Vec<u8>> {
+    let mut picked = Vec::with_capacity(QUIZ_WORDS);
+    let mut buf = [0u8; 1];
+    while picked.len() < QUIZ_WORDS {
+        sotto_identity::random_bytes(&mut buf)?;
+        // Rejection sampling keeps every position equally likely (240 = 10 * 24).
+        if buf[0] < 240 {
+            let pos = buf[0] % 24 + 1;
+            if !picked.contains(&pos) {
+                picked.push(pos);
+            }
+        }
+    }
+    picked.sort_unstable();
+    Ok(picked)
+}
+
 impl Core {
     pub fn new(config: CoreConfig) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        Self { config, events }
+        Self {
+            config,
+            events,
+            session: Mutex::new(Session::Empty),
+        }
     }
 
     pub fn config(&self) -> &CoreConfig {
@@ -68,55 +177,225 @@ impl Core {
     // ---- Identity (milestone 2) ----------------------------------------------------
 
     pub async fn identity_state(&self) -> Result<IdentityState> {
-        stub(Feature::RecoveryPhrase, "identity_state")
+        let session = self.session.lock().await;
+        Ok(match *session {
+            Session::Unlocked(_) => IdentityState::Unlocked,
+            _ if self.vault_path().exists() => IdentityState::Locked,
+            _ => IdentityState::None,
+        })
     }
 
-    /// Generates the root identity and its 24-word recovery phrase, plus this device's
-    /// hardware-backed key and certificate.
-    pub async fn create_identity(&self) -> Result<NewIdentity> {
-        stub(Feature::RecoveryPhrase, "create_identity")
+    /// Generates the root identity and its 24-word recovery phrase, plus this device's key
+    /// and certificate. Nothing is written to disk until the user passes the confirmation
+    /// quiz in [`Core::confirm_recovery_phrase`], so a phrase that was never written
+    /// down never becomes the only key to an account.
+    ///
+    /// Calling it again before confirming replaces the pending identity.
+    pub async fn create_identity(&self, protection: DeviceProtection) -> Result<NewIdentity> {
+        let passphrase = Self::passphrase_tier(protection)?;
+        let mut session = self.session.lock().await;
+        self.ensure_no_identity(&session)?;
+
+        let phrase = RecoveryPhrase::generate()?;
+        let contents = self.certify_new_device(&phrase)?;
+        let positions = quiz_positions()?;
+        let new = NewIdentity {
+            account: AccountId::new(contents.account_key.account_id()),
+            recovery_phrase: phrase.words(),
+            confirm_positions: positions.clone(),
+        };
+        *session = Session::Pending(Box::new(Pending {
+            phrase,
+            positions,
+            passphrase,
+            contents,
+        }));
+        Ok(new)
     }
 
-    /// The confirmation quiz after the phrase is shown once.
+    /// The confirmation quiz: `words` are the words at [`NewIdentity::confirm_positions`],
+    /// in that order. On success the identity is saved and this device is unlocked.
     pub async fn confirm_recovery_phrase(&self, words: Vec<String>) -> Result<()> {
         if words.is_empty() {
             return Err(CoreError::invalid_input("no words given"));
         }
-        stub(Feature::RecoveryPhrase, "confirm_recovery_phrase")
-    }
-
-    pub async fn restore_identity(&self, phrase: Vec<String>) -> Result<Profile> {
-        if phrase.len() != 24 {
+        let mut session = self.session.lock().await;
+        let Session::Pending(pending) = &*session else {
+            return Err(CoreError::invalid_state(
+                "there is no new identity waiting to be confirmed",
+            ));
+        };
+        if words.len() != pending.positions.len() {
             return Err(CoreError::invalid_input(format!(
-                "a recovery phrase has 24 words, got {}",
-                phrase.len()
+                "expected {} words, got {}",
+                pending.positions.len(),
+                words.len()
             )));
         }
-        stub(Feature::RecoveryPhrase, "restore_identity")
+        for (pos, typed) in pending.positions.iter().zip(&words) {
+            let expected = pending.phrase.word(usize::from(*pos)).unwrap_or_default();
+            if !typed.trim().eq_ignore_ascii_case(expected) {
+                return Err(CoreError::invalid_input(format!(
+                    "word #{pos} doesn't match your recovery phrase"
+                )));
+            }
+        }
+        let contents = pending.contents.clone();
+        let passphrase = pending.passphrase.clone();
+        self.save_vault(contents.clone(), passphrase).await?;
+        *session = Session::Unlocked(Box::new(Unlocked::new(contents)));
+        Ok(())
     }
 
-    /// Unwraps the local database key with biometrics / PIN.
-    pub async fn unlock(&self) -> Result<()> {
-        stub(Feature::HardwareDeviceKeys, "unlock")
+    /// Rebuilds the identity from its recovery phrase on this device: same account and
+    /// safety number, a fresh device key and certificate. Refuses if this device already
+    /// has an identity; remove it first with [`Core::remove_identity`].
+    pub async fn restore_identity(
+        &self,
+        phrase: Vec<String>,
+        protection: DeviceProtection,
+    ) -> Result<Profile> {
+        let phrase = RecoveryPhrase::from_words(&phrase)?;
+        let passphrase = Self::passphrase_tier(protection)?;
+        let mut session = self.session.lock().await;
+        self.ensure_no_identity(&session)?;
+        let contents = self.certify_new_device(&phrase)?;
+        drop(phrase);
+        self.save_vault(contents.clone(), passphrase).await?;
+        let unlocked = Unlocked::new(contents);
+        let profile = unlocked.profile();
+        *session = Session::Unlocked(Box::new(unlocked));
+        Ok(profile)
     }
 
+    /// Opens this device's identity. Today that takes the passphrase chosen at setup;
+    /// hardware keystores (biometrics / PIN) arrive with [`Feature::HardwareDeviceKeys`].
+    pub async fn unlock(&self, passphrase: Passphrase) -> Result<Profile> {
+        let mut session = self.session.lock().await;
+        if let Session::Unlocked(u) = &*session {
+            return Ok(u.profile());
+        }
+        let path = self.vault_path();
+        if !path.exists() {
+            return Err(CoreError::invalid_state("this device has no identity yet"));
+        }
+        let contents = tokio::task::spawn_blocking(move || -> Result<_> {
+            let bytes = std::fs::read(&path).map_err(sotto_identity::Error::from)?;
+            let (contents, _local_key) = vault::open_with_passphrase(&bytes, &passphrase)?;
+            Ok(contents)
+        })
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))??;
+        let unlocked = Unlocked::new(contents);
+        let profile = unlocked.profile();
+        *session = Session::Unlocked(Box::new(unlocked));
+        Ok(profile)
+    }
+
+    /// Drops the decrypted keys from memory. A pending, unconfirmed identity is kept.
     pub async fn lock(&self) -> Result<()> {
-        stub(Feature::HardwareDeviceKeys, "lock")
+        let mut session = self.session.lock().await;
+        if matches!(*session, Session::Unlocked(_)) {
+            *session = Session::Empty;
+        }
+        Ok(())
+    }
+
+    /// Deletes this device's identity file and forgets everything in memory. The account
+    /// itself survives in the recovery phrase; without the phrase it is gone for good, so
+    /// UIs must make the user confirm. Works while locked, for a forgotten passphrase.
+    pub async fn remove_identity(&self) -> Result<()> {
+        let mut session = self.session.lock().await;
+        match std::fs::remove_file(self.vault_path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CoreError::storage(e.to_string())),
+        }
+        *session = Session::Empty;
+        Ok(())
     }
 
     pub async fn profile(&self) -> Result<Profile> {
-        stub(Feature::AnonymousAccount, "profile")
+        self.unlocked(|u| u.profile()).await
     }
 
+    /// Usernames are registered in the key transparency log, so they arrive with it.
     pub async fn set_username(&self, username: Option<String>) -> Result<Profile> {
         let _ = username;
-        stub(Feature::AnonymousAccount, "set_username")
+        stub(Feature::KeyTransparency, "set_username")
+    }
+
+    // ---- Identity helpers ----------------------------------------------------------
+
+    fn vault_path(&self) -> PathBuf {
+        self.config.data_dir.join(VAULT_FILE)
+    }
+
+    fn passphrase_tier(protection: DeviceProtection) -> Result<Passphrase> {
+        match protection {
+            DeviceProtection::Passphrase(p) => {
+                if p.char_len() < MIN_PASSPHRASE_CHARS {
+                    return Err(CoreError::invalid_input(format!(
+                        "use a passphrase of at least {MIN_PASSPHRASE_CHARS} characters"
+                    )));
+                }
+                Ok(p)
+            }
+            DeviceProtection::Platform => {
+                stub(Feature::HardwareDeviceKeys, "create_identity(Platform)")
+            }
+        }
+    }
+
+    fn ensure_no_identity(&self, session: &Session) -> Result<()> {
+        if matches!(session, Session::Unlocked(_)) || self.vault_path().exists() {
+            return Err(CoreError::invalid_state(
+                "this device already has an identity; remove it first",
+            ));
+        }
+        Ok(())
+    }
+
+    fn certify_new_device(&self, phrase: &RecoveryPhrase) -> Result<VaultContents> {
+        let root = phrase.root_key();
+        let device_key = DeviceKey::generate()?;
+        let now = now_ms();
+        Ok(VaultContents {
+            account_key: root.public(),
+            certificate: root.certify(&device_key.public(), now),
+            device_key,
+            device_name: self.config.device_name.clone(),
+            created_at_ms: now,
+        })
+    }
+
+    async fn save_vault(&self, contents: VaultContents, passphrase: Passphrase) -> Result<()> {
+        let path = self.vault_path();
+        let cost = self.config.kdf_cost;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let bytes = vault::seal_with_passphrase(&contents, &passphrase, cost)?;
+            vault::write_file(&path, &bytes)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))?
+    }
+
+    async fn unlocked<T>(&self, f: impl FnOnce(&Unlocked) -> T) -> Result<T> {
+        match &*self.session.lock().await {
+            Session::Unlocked(u) => Ok(f(u)),
+            _ if self.vault_path().exists() => {
+                Err(CoreError::invalid_state("unlock this device first"))
+            }
+            _ => Err(CoreError::invalid_state("this device has no identity yet")),
+        }
     }
 
     // ---- Devices (v1) ------------------------------------------------------------
 
+    /// This account's devices. Until multi-device linking lands, that's just this one.
     pub async fn devices(&self) -> Result<Vec<Device>> {
-        stub(Feature::MultiDevice, "devices")
+        self.unlocked(|u| vec![u.device()]).await
     }
 
     pub async fn start_device_link(&self) -> Result<LinkCode> {

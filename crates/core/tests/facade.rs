@@ -1,5 +1,6 @@
-//! Milestone 1 exit checks: the registry is consistent, and every call into a stubbed
-//! feature reports `NotImplemented` for the feature the registry says it belongs to.
+//! Registry checks: the registry is consistent, and every call into a stubbed feature
+//! reports `NotImplemented` for the feature the registry says it belongs to. Identity,
+//! which is real since milestone 2, is covered in `identity.rs`.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -8,9 +9,7 @@ use sotto_core::types::*;
 use sotto_core::{Core, CoreConfig, CoreError, Feature, FeatureStatus, Result};
 
 fn core() -> Core {
-    Core::new(CoreConfig {
-        data_dir: PathBuf::from("/nonexistent"),
-    })
+    Core::new(CoreConfig::new(PathBuf::from("/nonexistent"), "test"))
 }
 
 fn expect_stub<T: std::fmt::Debug>(res: Result<T>, feature: Feature, seen: &mut HashSet<Feature>) {
@@ -37,28 +36,20 @@ async fn every_stub_call_reports_its_feature() {
     let acct = || AccountId::new("a1");
     let chan = || ChannelId::new("ch1");
     let comm = || CommunityId::new("co1");
-    let words = || vec!["word".to_owned(); 24];
 
     expect_stub(c.trust_checks().await, F::KeyTransparency, s);
 
-    expect_stub(c.identity_state().await, F::RecoveryPhrase, s);
-    expect_stub(c.create_identity().await, F::RecoveryPhrase, s);
     expect_stub(
-        c.confirm_recovery_phrase(words()).await,
-        F::RecoveryPhrase,
+        c.create_identity(DeviceProtection::Platform).await,
+        F::HardwareDeviceKeys,
         s,
     );
-    expect_stub(c.restore_identity(words()).await, F::RecoveryPhrase, s);
-    expect_stub(c.unlock().await, F::HardwareDeviceKeys, s);
-    expect_stub(c.lock().await, F::HardwareDeviceKeys, s);
-    expect_stub(c.profile().await, F::AnonymousAccount, s);
     expect_stub(
         c.set_username(Some("x".into())).await,
-        F::AnonymousAccount,
+        F::KeyTransparency,
         s,
     );
 
-    expect_stub(c.devices().await, F::MultiDevice, s);
     expect_stub(c.start_device_link().await, F::MultiDevice, s);
     expect_stub(
         c.complete_device_link("123".into()).await,
@@ -215,12 +206,19 @@ fn registry_is_consistent() {
     }
     assert_eq!(core().features().len(), Feature::ALL.len());
 
-    // Milestone 1 delivers exactly the Project status screen.
+    // Milestones 1 and 2 deliver exactly these.
     let working: Vec<_> = Feature::ALL
         .iter()
         .filter(|f| f.info().status >= FeatureStatus::Working)
         .collect();
-    assert_eq!(working, vec![&Feature::ProjectStatus]);
+    assert_eq!(
+        working,
+        vec![
+            &Feature::ProjectStatus,
+            &Feature::RecoveryPhrase,
+            &Feature::AnonymousAccount
+        ]
+    );
 
     // Roadmap order: milestones never go backwards in the registry.
     let ms: Vec<u8> = Feature::ALL
@@ -293,7 +291,11 @@ fn not_implemented_serializes_for_uis() {
 async fn input_is_validated_before_the_stub() {
     let c = core();
     assert!(matches!(
-        c.restore_identity(vec!["a".into(); 12]).await,
+        c.restore_identity(
+            vec!["a".into(); 12],
+            DeviceProtection::Passphrase("long enough".into())
+        )
+        .await,
         Err(CoreError::InvalidInput { .. })
     ));
     assert!(matches!(
@@ -304,13 +306,4 @@ async fn input_is_validated_before_the_stub() {
         c.send_file(ChannelId::new("c"), PathBuf::new()).await,
         Err(CoreError::InvalidInput { .. })
     ));
-}
-
-#[test]
-fn recovery_phrase_is_redacted_in_debug() {
-    let id = NewIdentity {
-        account: AccountId::new("a"),
-        recovery_phrase: vec!["secretword".into(); 24],
-    };
-    assert!(!format!("{id:?}").contains("secretword"));
 }

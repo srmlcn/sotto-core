@@ -117,13 +117,13 @@ macro_rules! registry {
 registry! {
     ProjectStatus        => "app.project-status",     "Project status",                 Mvp,   Some(1),  Working,
         "This screen: every feature and its status, read from sotto-core.";
-    RecoveryPhrase       => "identity.recovery",      "Recovery phrase + root identity", Mvp,  Some(2),  Stub,
+    RecoveryPhrase       => "identity.recovery",      "Recovery phrase + root identity", Mvp,  Some(2),  Working,
         "24-word phrase generated on first launch; restores your identity anywhere.";
     HardwareDeviceKeys   => "identity.device-keys",   "Hardware device keys",           Mvp,   Some(2),  Stub,
-        "P-256 device keys in Secure Enclave / TPM / StrongBox, unlocked by biometrics or PIN.";
-    AnonymousAccount     => "identity.anonymous",     "Anonymous account",              Mvp,   Some(2),  Stub,
-        "Account is a public key; no phone number or email. Optional username.";
-    LocalStorage         => "storage.local-db",       "Encrypted local database",       Mvp,   Some(2),  Stub,
+        "P-256 device keys in Secure Enclave / TPM / StrongBox, unlocked by biometrics or PIN. Until then, keys are sealed with a passphrase (Argon2id).";
+    AnonymousAccount     => "identity.anonymous",     "Anonymous account",              Mvp,   Some(2),  Working,
+        "Account is a public key; no phone number or email. Optional usernames arrive with key transparency.";
+    LocalStorage         => "storage.local-db",       "Encrypted local database",       Mvp,   Some(3),  Stub,
         "SQLCipher database (messages, settings, MLS state) wrapped by the device key.";
     DirectMessages       => "messaging.dm",           "Direct messages",                Mvp,   Some(3),  Stub,
         "MLS-encrypted DMs (2-member groups) through the delivery service.";
