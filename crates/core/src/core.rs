@@ -299,9 +299,13 @@ impl Core {
 
     // ---- Files (milestone 6) ----------------------------------------------------------
 
-    /// Encrypts, chunks and uploads a file, then sends its key to the conversation.
-    pub async fn send_file(&self, conversation: ConversationId, path: PathBuf) -> Result<Transfer> {
-        let _ = (conversation, path);
+    /// Encrypts, chunks and uploads a file, then sends its key to a text channel: a
+    /// community text channel, or a DM's or group's `text_channel`.
+    pub async fn send_file(&self, channel: ChannelId, path: PathBuf) -> Result<Transfer> {
+        if path.as_os_str().is_empty() {
+            return Err(CoreError::invalid_input("no file chosen"));
+        }
+        let _ = channel;
         stub(Feature::EncryptedFiles, "send_file")
     }
 
@@ -326,11 +330,14 @@ impl Core {
 
     // ---- Calls and voice channels (milestone 7) ----------------------------------------
 
+    /// Rings the other members of a DM or group and joins its `voice_channel`.
     pub async fn start_call(&self, conversation: ConversationId, video: bool) -> Result<CallInfo> {
         let _ = (conversation, video);
         stub(Feature::Calls, "start_call")
     }
 
+    /// Joins a voice channel without ringing anyone: a community voice channel, or a
+    /// DM's or group's `voice_channel` when a call is already running there.
     pub async fn join_voice_channel(&self, channel: ChannelId) -> Result<CallInfo> {
         let _ = channel;
         stub(Feature::VoiceChannels, "join_voice_channel")
@@ -348,6 +355,8 @@ impl Core {
 
     // ---- Streaming (milestone 9) -----------------------------------------------------
 
+    /// Goes live in a voice channel: a community voice channel, or a DM's or group's
+    /// `voice_channel` during a call.
     pub async fn start_stream(
         &self,
         channel: ChannelId,
@@ -358,8 +367,9 @@ impl Core {
         stub(Feature::Streaming, "start_stream")
     }
 
-    pub async fn live_streams(&self, community: CommunityId) -> Result<Vec<StreamInfo>> {
-        let _ = community;
+    /// Streams that are live in a voice channel.
+    pub async fn live_streams(&self, channel: ChannelId) -> Result<Vec<StreamInfo>> {
+        let _ = channel;
         stub(Feature::Streaming, "live_streams")
     }
 

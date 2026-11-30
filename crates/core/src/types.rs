@@ -148,6 +148,10 @@ pub enum ConversationKind {
     Group,
 }
 
+/// A DM or group. Underneath, it is a private text channel plus a private voice
+/// channel shared by its members, so anything a text channel supports (messages,
+/// files) or a voice channel supports (calls, streams) works here too. Apps show it
+/// as one conversation with both options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSummary {
@@ -157,6 +161,10 @@ pub struct ConversationSummary {
     pub member_count: u32,
     pub unread: u32,
     pub last_activity_ms: Option<u64>,
+    /// Where its messages and files go.
+    pub text_channel: ChannelId,
+    /// Where its calls and streams happen.
+    pub voice_channel: ChannelId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

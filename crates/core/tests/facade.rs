@@ -126,7 +126,7 @@ async fn every_stub_call_reports_its_feature() {
     );
 
     expect_stub(
-        c.send_file(conv(), "/tmp/x".into()).await,
+        c.send_file(chan(), "/tmp/x".into()).await,
         F::EncryptedFiles,
         s,
     );
@@ -158,7 +158,7 @@ async fn every_stub_call_reports_its_feature() {
         F::Streaming,
         s,
     );
-    expect_stub(c.live_streams(comm()).await, F::Streaming, s);
+    expect_stub(c.live_streams(chan()).await, F::Streaming, s);
     expect_stub(
         c.watch_stream(StreamId::new("s"), None).await,
         F::Streaming,
@@ -298,6 +298,10 @@ async fn input_is_validated_before_the_stub() {
     ));
     assert!(matches!(
         c.send_text(ConversationId::new("c"), String::new()).await,
+        Err(CoreError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        c.send_file(ChannelId::new("c"), PathBuf::new()).await,
         Err(CoreError::InvalidInput { .. })
     ));
 }
