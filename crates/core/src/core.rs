@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sotto_identity::vault::{self, KdfCost, VaultContents};
 use sotto_identity::{DeviceKey, RecoveryPhrase};
-use tokio::sync::{broadcast, Mutex};
+use std::sync::Arc;
+
+use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 
 use crate::error::{CoreError, Result};
 use crate::features::{all_features, Feature, FeatureInfo};
@@ -52,8 +54,11 @@ impl CoreConfig {
 pub struct Core {
     config: CoreConfig,
     events: broadcast::Sender<CoreEvent>,
-    /// Identity operations are serialized: one create / confirm / restore / unlock at a time.
-    session: Mutex<Session>,
+    /// Identity operations are serialized: one create / confirm / restore / unlock /
+    /// remove at a time. Operations that touch disk move their guard into the blocking
+    /// task, so a caller that gives up mid-write can't let another operation run until
+    /// the write and the state change that follows it have both finished.
+    session: Arc<Mutex<Session>>,
 }
 
 /// What the core holds in memory. Whether an identity exists on disk is read from the
@@ -143,7 +148,7 @@ impl Core {
         Self {
             config,
             events,
-            session: Mutex::new(Session::Empty),
+            session: Arc::new(Mutex::new(Session::Empty)),
         }
     }
 
@@ -219,7 +224,7 @@ impl Core {
         if words.is_empty() {
             return Err(CoreError::invalid_input("no words given"));
         }
-        let mut session = self.session.lock().await;
+        let session = self.session.clone().lock_owned().await;
         let Session::Pending(pending) = &*session else {
             return Err(CoreError::invalid_state(
                 "there is no new identity waiting to be confirmed",
@@ -242,8 +247,7 @@ impl Core {
         }
         let contents = pending.contents.clone();
         let passphrase = pending.passphrase.clone();
-        self.save_vault(contents.clone(), passphrase).await?;
-        *session = Session::Unlocked(Box::new(Unlocked::new(contents)));
+        self.commit_vault(session, contents, passphrase).await?;
         Ok(())
     }
 
@@ -257,21 +261,17 @@ impl Core {
     ) -> Result<Profile> {
         let phrase = RecoveryPhrase::from_words(&phrase)?;
         let passphrase = Self::passphrase_tier(protection)?;
-        let mut session = self.session.lock().await;
+        let session = self.session.clone().lock_owned().await;
         self.ensure_no_identity(&session)?;
         let contents = self.certify_new_device(&phrase)?;
         drop(phrase);
-        self.save_vault(contents.clone(), passphrase).await?;
-        let unlocked = Unlocked::new(contents);
-        let profile = unlocked.profile();
-        *session = Session::Unlocked(Box::new(unlocked));
-        Ok(profile)
+        self.commit_vault(session, contents, passphrase).await
     }
 
     /// Opens this device's identity. Today that takes the passphrase chosen at setup;
     /// hardware keystores (biometrics / PIN) arrive with [`Feature::HardwareDeviceKeys`].
     pub async fn unlock(&self, passphrase: Passphrase) -> Result<Profile> {
-        let mut session = self.session.lock().await;
+        let mut session = self.session.clone().lock_owned().await;
         if let Session::Unlocked(u) = &*session {
             return Ok(u.profile());
         }
@@ -279,17 +279,16 @@ impl Core {
         if !path.exists() {
             return Err(CoreError::invalid_state("this device has no identity yet"));
         }
-        let contents = tokio::task::spawn_blocking(move || -> Result<_> {
+        tokio::task::spawn_blocking(move || -> Result<Profile> {
             let bytes = std::fs::read(&path).map_err(sotto_identity::Error::from)?;
             let (contents, _local_key) = vault::open_with_passphrase(&bytes, &passphrase)?;
-            Ok(contents)
+            let unlocked = Unlocked::new(contents);
+            let profile = unlocked.profile();
+            *session = Session::Unlocked(Box::new(unlocked));
+            Ok(profile)
         })
         .await
-        .map_err(|e| CoreError::storage(e.to_string()))??;
-        let unlocked = Unlocked::new(contents);
-        let profile = unlocked.profile();
-        *session = Session::Unlocked(Box::new(unlocked));
-        Ok(profile)
+        .map_err(|e| CoreError::storage(e.to_string()))?
     }
 
     /// Drops the decrypted keys from memory. A pending, unconfirmed identity is kept.
@@ -369,13 +368,25 @@ impl Core {
         })
     }
 
-    async fn save_vault(&self, contents: VaultContents, passphrase: Passphrase) -> Result<()> {
+    /// Seals and writes a new vault, then unlocks with it, all inside one blocking task
+    /// that owns the session guard, so cancelling the caller can't interleave another
+    /// operation with the write. Never replaces an existing
+    /// vault, even one another `Core` on the same data directory just wrote.
+    async fn commit_vault(
+        &self,
+        mut session: OwnedMutexGuard<Session>,
+        contents: VaultContents,
+        passphrase: Passphrase,
+    ) -> Result<Profile> {
         let path = self.vault_path();
         let cost = self.config.kdf_cost;
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        tokio::task::spawn_blocking(move || -> Result<Profile> {
             let bytes = vault::seal_with_passphrase(&contents, &passphrase, cost)?;
-            vault::write_file(&path, &bytes)?;
-            Ok(())
+            vault::write_new_file(&path, &bytes)?;
+            let unlocked = Unlocked::new(contents);
+            let profile = unlocked.profile();
+            *session = Session::Unlocked(Box::new(unlocked));
+            Ok(profile)
         })
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?

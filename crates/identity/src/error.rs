@@ -16,6 +16,9 @@ pub enum Error {
     BadCertificate(String),
     #[error("the system random number generator failed: {0}")]
     Random(String),
+    /// A vault already exists where a new one was about to be written.
+    #[error("this device already has an identity")]
+    VaultExists,
     #[error("could not read or write the identity file: {0}")]
     Io(String),
 }

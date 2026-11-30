@@ -183,6 +183,50 @@ async fn one_identity_per_device() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn two_instances_on_one_data_dir_cannot_overwrite_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = core_in(dir.path());
+    let b = core_in(dir.path());
+    let new_a = a.create_identity(pass()).await.unwrap();
+    let new_b = b.create_identity(pass()).await.unwrap();
+    a.confirm_recovery_phrase(answers(&new_a)).await.unwrap();
+    assert!(matches!(
+        b.confirm_recovery_phrase(answers(&new_b)).await,
+        Err(CoreError::InvalidState { .. })
+    ));
+    // The first identity is still the one on disk.
+    let c = core_in(dir.path());
+    let p = c.unlock("correct horse battery".into()).await.unwrap();
+    assert_eq!(p.account, new_a.account);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_confirm_cannot_resurrect_a_removed_identity() {
+    use std::future::Future;
+    use std::task::Poll;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = core_in(dir.path());
+    let new = core.create_identity(pass()).await.unwrap();
+
+    // Start confirming, let it reach the disk write, then abandon it.
+    let mut confirm = Box::pin(core.confirm_recovery_phrase(answers(&new)));
+    std::future::poll_fn(|cx| {
+        let _ = confirm.as_mut().poll(cx);
+        Poll::Ready(())
+    })
+    .await;
+    drop(confirm);
+
+    // Removal waits for the abandoned write instead of racing it.
+    core.remove_identity().await.unwrap();
+    // Give an abandoned write (if removal hadn't waited for it) time to land.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!dir.path().join("identity.vault").exists());
+    assert_eq!(core.identity_state().await.unwrap(), IdentityState::None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rejects_weak_passphrases_and_bad_phrases() {
     let dir = tempfile::tempdir().unwrap();
     let core = core_in(dir.path());

@@ -316,17 +316,31 @@ pub fn open_with_passphrase(
     Ok((contents, local))
 }
 
-/// Writes `bytes` to `path` atomically (temp file + rename), owner-only on Unix.
-pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes a new vault to `path`, refusing to replace one that already exists.
+///
+/// The bytes go to a uniquely named temp file created exclusively (owner-only on Unix),
+/// so a file or symlink an attacker planted at a predictable name is never reused. The
+/// temp file is then hard-linked into place, which fails atomically if `path` exists:
+/// two app instances racing to create an identity can't overwrite each other's vault.
+/// Returns [`Error::VaultExists`] in that case. The temp file is always cleaned up.
+pub fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let dir = path
         .parent()
         .ok_or_else(|| Error::Io("vault path has no parent directory".into()))?;
     std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("tmp");
-    {
+
+    let mut suffix = [0u8; 8];
+    crate::random(&mut suffix)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", crate::base32(&suffix)));
+
+    let result = (|| -> Result<()> {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -335,9 +349,15 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+        drop(f);
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::VaultExists),
+            Err(e) => Err(e.into()),
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 mod b64 {
@@ -445,16 +465,40 @@ mod tests {
     }
 
     #[test]
-    fn write_file_is_owner_only() {
+    fn write_new_file_is_owner_only_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("sub/identity.vault");
-        write_file(&p, b"x").unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), b"x");
+        write_new_file(&p, b"first").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"first");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&p).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        assert_eq!(write_new_file(&p, b"second"), Err(Error::VaultExists));
+        assert_eq!(std::fs::read(&p).unwrap(), b"first");
+        // No temp files left behind, on success or failure.
+        let names: Vec<_> = std::fs::read_dir(p.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("identity.vault")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_world_readable_temp_files_are_not_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("identity.vault");
+        // The old fixed temp name, pre-created world-readable by someone else.
+        let planted = dir.path().join("identity.tmp");
+        std::fs::write(&planted, b"planted").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_new_file(&p, b"secret").unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read(&planted).unwrap(), b"planted");
     }
 }

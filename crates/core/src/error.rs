@@ -82,6 +82,9 @@ impl From<sotto_identity::Error> for CoreError {
         match e {
             E::InvalidPhrase(m) => Self::invalid_input(m),
             E::WrongPassphrase => Self::WrongPassphrase,
+            E::VaultExists => {
+                Self::invalid_state("this device already has an identity; remove it first")
+            }
             E::CorruptVault(_) | E::Io(_) | E::BadCertificate(_) | E::Random(_) => {
                 Self::storage(e.to_string())
             }
