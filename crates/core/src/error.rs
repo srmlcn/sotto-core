@@ -22,6 +22,16 @@ pub enum CoreError {
     /// The caller passed something the core refuses before doing any work.
     #[error("invalid input: {message}")]
     InvalidInput { message: String },
+    /// The passphrase didn't unlock this device's identity.
+    #[error("wrong passphrase")]
+    WrongPassphrase,
+    /// The call doesn't fit the current state, e.g. reading the profile while locked or
+    /// creating an identity on a device that already has one.
+    #[error("{message}")]
+    InvalidState { message: String },
+    /// Reading or writing local data failed, or the identity file is damaged.
+    #[error("storage error: {message}")]
+    Storage { message: String },
 }
 
 fn milestone_label(m: Option<u8>) -> String {
@@ -45,11 +55,39 @@ impl CoreError {
         }
     }
 
+    pub fn invalid_state(message: impl Into<String>) -> Self {
+        Self::InvalidState {
+            message: message.into(),
+        }
+    }
+
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self::Storage {
+            message: message.into(),
+        }
+    }
+
     /// The feature this error is about, when it is a `NotImplemented`.
     pub fn unimplemented_feature(&self) -> Option<Feature> {
         match self {
             Self::NotImplemented { feature, .. } => Some(*feature),
             _ => None,
+        }
+    }
+}
+
+impl From<sotto_identity::Error> for CoreError {
+    fn from(e: sotto_identity::Error) -> Self {
+        use sotto_identity::Error as E;
+        match e {
+            E::InvalidPhrase(m) => Self::invalid_input(m),
+            E::WrongPassphrase => Self::WrongPassphrase,
+            E::VaultExists => {
+                Self::invalid_state("this device already has an identity; remove it first")
+            }
+            E::CorruptVault(_) | E::Io(_) | E::BadCertificate(_) | E::Random(_) => {
+                Self::storage(e.to_string())
+            }
         }
     }
 }

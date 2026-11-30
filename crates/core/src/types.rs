@@ -1,5 +1,5 @@
 //! Plain data types the facade hands to UIs. Everything here is serializable so the
-//! desktop shell (Tauri) and later the uniffi bindings can pass it across unchanged.
+//! desktop shell and later the uniffi bindings can pass it across unchanged.
 //! None of these types carry key material, with one exception: [`NewIdentity`]
 //! serializes the recovery phrase in full so the UI can show it once. UIs must never
 //! log, persist or cache it.
@@ -60,6 +60,8 @@ pub enum IdentityState {
 pub struct NewIdentity {
     pub account: AccountId,
     pub recovery_phrase: Vec<String>,
+    /// 1-based positions of the words the confirmation quiz asks for, ascending.
+    pub confirm_positions: Vec<u8>,
 }
 
 impl std::fmt::Debug for NewIdentity {
@@ -67,8 +69,23 @@ impl std::fmt::Debug for NewIdentity {
         f.debug_struct("NewIdentity")
             .field("account", &self.account)
             .field("recovery_phrase", &"<redacted>")
+            .field("confirm_positions", &self.confirm_positions)
             .finish()
     }
+}
+
+pub use sotto_identity::Passphrase;
+
+/// How this device protects its identity keys.
+#[derive(Debug, Clone)]
+pub enum DeviceProtection {
+    /// Passphrase + Argon2id. Works everywhere; the weakest tier, so UIs should say so.
+    Passphrase(Passphrase),
+    /// The platform keystore (Secure Enclave, TPM, StrongBox) unlocked by biometrics or
+    /// PIN. Not built yet: returns `NotImplemented` for [`Feature::HardwareDeviceKeys`].
+    ///
+    /// [`Feature::HardwareDeviceKeys`]: crate::Feature::HardwareDeviceKeys
+    Platform,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

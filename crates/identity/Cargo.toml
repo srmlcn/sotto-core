@@ -1,0 +1,29 @@
+[package]
+name = "sotto-identity"
+description = "Sotto's identity keys: recovery phrase, root identity, device keys and certificates, and the encrypted on-disk vault."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2 = { version = "0.5", features = ["zeroize"] }
+bip39 = { version = "2", features = ["zeroize"] }
+chacha20poly1305 = "0.10"
+data-encoding = "2"
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+getrandom = "0.2"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdsa"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
