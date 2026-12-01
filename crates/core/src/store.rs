@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 use sotto_identity::vault::LocalKey;
 
 use crate::error::{CoreError, Result};
-use crate::types::{AccountId, ConversationId, Message, Settings};
+use crate::types::{AccountId, ConversationId, Message, MessageId, Settings};
 
 /// File name inside the data directory.
 pub const STORE_FILE: &str = "local.db";
+
+/// Lock file that keeps a second instance off the same local database.
+const LOCK_FILE: &str = "local.db.lock";
 
 /// Associated data: binds the ciphertext to its purpose and format version.
 const AAD: &[u8] = b"sotto/local-db/v1";
@@ -53,6 +56,38 @@ pub struct LocalData {
     /// OpenMLS key/value state: group secrets and unused key package secrets.
     #[serde(with = "b64_pairs")]
     pub mls: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Ciphertext waiting for the server to accept it, saved in the same write as the
+    /// MLS state that produced it, so nothing is lost to a crash or a dropped request.
+    #[serde(default)]
+    pub outbox: Vec<Outbound>,
+}
+
+/// One payload for the delivery server, and what it's for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outbound {
+    /// Unique within the outbox.
+    pub seq: u64,
+    pub to: Vec<String>,
+    #[serde(with = "b64_bytes")]
+    pub payload: Vec<u8>,
+    pub kind: OutboundKind,
+    pub queued_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    tag = "type",
+    rename_all_fields = "camelCase"
+)]
+pub enum OutboundKind {
+    /// A new DM's Welcome to the other person's devices.
+    Welcome,
+    /// One of this device's text messages.
+    Text { message: MessageId },
+    /// A delivery receipt for messages this device received.
+    Receipt,
 }
 
 /// Where the local database lives and the key that opens it.
@@ -97,20 +132,78 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("db.tmp");
+    // A fresh, unpredictable name opened with `create_new`, so a file or symlink
+    // planted at the temp path can't redirect the write.
+    let mut suffix = [0u8; 8];
+    sotto_identity::random_bytes(&mut suffix).map_err(std::io::Error::other)?;
+    let tmp = dir.join(format!(
+        ".{STORE_FILE}.{}.tmp",
+        data_encoding::BASE32_NOPAD
+            .encode(&suffix)
+            .to_ascii_lowercase()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    let result = (|| {
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    result
+}
+
+/// Holds the data folder for one running Sotto. Two processes (or two `Core`s) working
+/// on the same local database would each overwrite the other's history and MLS state,
+/// so the second one is refused instead.
+#[derive(Debug)]
+pub struct DirLock {
+    _file: std::fs::File,
+}
+
+impl DirLock {
+    pub fn acquire(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir).map_err(|e| CoreError::storage(e.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(data_dir.join(LOCK_FILE))
+            .map_err(|e| CoreError::storage(e.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::invalid_state(
+                "Sotto is already open with this data folder",
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(CoreError::storage(e.to_string())),
+        }
+    }
+}
+
+mod b64_bytes {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 mod b64_list {
@@ -155,5 +248,39 @@ mod b64_pairs {
                 ))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_holder_per_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DirLock::acquire(dir.path()).unwrap();
+        assert!(matches!(
+            DirLock::acquire(dir.path()),
+            Err(CoreError::InvalidState { .. })
+        ));
+        drop(first);
+        DirLock::acquire(dir.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_do_not_follow_planted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        // The old fixed temp name, pointed somewhere else.
+        std::os::unix::fs::symlink(&victim, dir.path().join("local.db.tmp")).unwrap();
+        write_atomic(&dir.path().join(STORE_FILE), b"new").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dir.path().join(STORE_FILE)).unwrap(), b"new");
+        assert!(!std::fs::symlink_metadata(dir.path().join(STORE_FILE))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }

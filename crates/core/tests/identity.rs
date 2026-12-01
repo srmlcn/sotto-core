@@ -194,8 +194,14 @@ async fn two_instances_on_one_data_dir_cannot_overwrite_each_other() {
         b.confirm_recovery_phrase(answers(&new_b)).await,
         Err(CoreError::InvalidState { .. })
     ));
-    // The first identity is still the one on disk.
+    // While the first is unlocked, nobody else can open the same local database.
     let c = core_in(dir.path());
+    assert!(matches!(
+        c.unlock("correct horse battery".into()).await,
+        Err(CoreError::InvalidState { .. })
+    ));
+    // Once it locks, the first identity is still the one on disk.
+    a.lock().await.unwrap();
     let p = c.unlock("correct horse battery".into()).await.unwrap();
     assert_eq!(p.account, new_a.account);
 }

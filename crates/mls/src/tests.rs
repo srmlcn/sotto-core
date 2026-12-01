@@ -133,3 +133,33 @@ fn a_key_package_works_once() {
     // The key package's secret was deleted when Bob used it.
     assert!(bob.client.receive(&w2).is_err());
 }
+
+#[test]
+fn a_member_cannot_add_someone_to_a_dm() {
+    let (alice, bob, mallory) = (person(), person(), person());
+    let group = dm(&alice, &bob);
+
+    // Bob (a valid member) commits an Add of Mallory's device.
+    let kp = mallory.client.new_key_packages(1).unwrap().remove(0);
+    let kp = bob
+        .client
+        .verify_key_package(&kp, &mallory.account)
+        .unwrap()
+        .key_package;
+    let mut g = bob.client.load(&GroupId::from_slice(&group)).unwrap();
+    let (commit, _welcome, _info) = g
+        .add_members(&bob.client.provider, &bob.client.signer(), &[kp])
+        .unwrap();
+    let commit = commit.tls_serialize_detached().unwrap();
+
+    assert!(alice.client.receive(&commit).is_err());
+    let accounts: Vec<_> = alice
+        .client
+        .members(&group)
+        .unwrap()
+        .iter()
+        .map(|c| c.account_key)
+        .collect();
+    assert_eq!(accounts.len(), 2);
+    assert!(!accounts.contains(&mallory.account));
+}

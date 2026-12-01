@@ -114,8 +114,6 @@ pub enum Received {
         sender: DeviceCertificate,
         plaintext: Vec<u8>,
     },
-    /// A handshake message (commit or proposal) that was applied.
-    Handshake { group: Vec<u8> },
 }
 
 /// One device's MLS client.
@@ -344,17 +342,11 @@ impl Client {
                 sender,
                 plaintext: app.into_bytes(),
             }),
-            ProcessedMessageContent::StagedCommitMessage(commit) => {
-                g.merge_staged_commit(&self.provider, *commit)
-                    .map_err(mls)?;
-                Ok(Received::Handshake { group })
-            }
-            ProcessedMessageContent::ProposalMessage(p) => {
-                g.store_pending_proposal(self.provider.storage(), *p)
-                    .map_err(mls)?;
-                Ok(Received::Handshake { group })
-            }
-            _ => Ok(Received::Handshake { group }),
+            // Membership never changes after a DM is created, so any commit or proposal
+            // is refused rather than applied: applying one unchecked would let a member
+            // add another account, or swap in a credential nobody verified. Groups that
+            // change membership (milestone 5) need each change validated first.
+            _ => Err(rejected("membership changes are not supported")),
         }
     }
 }

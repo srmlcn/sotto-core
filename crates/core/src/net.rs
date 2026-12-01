@@ -19,6 +19,16 @@ use crate::error::{CoreError, Result};
 /// checks the same bytes.
 const AUTH_CONTEXT: &[u8] = b"sotto/delivery-auth/v1";
 
+/// Prefix of errors where the server understood the request and said no, so sending
+/// the same thing again won't help.
+const REFUSED: &str = "server refused: ";
+
+/// True if the server turned the request down for good (as opposed to being
+/// unreachable or failing).
+pub fn is_refusal(e: &CoreError) -> bool {
+    matches!(e, CoreError::Network { message } if message.starts_with(REFUSED))
+}
+
 /// Ordinary requests give up after this long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -155,6 +165,9 @@ impl Delivery {
         let base = check_server_url(base)?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            // The http/https rule is checked on the configured address only, so never
+            // let the server send us somewhere else.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| CoreError::network(e.to_string()))?;
         Ok(Self {
@@ -176,7 +189,14 @@ impl Delivery {
             .await
             .map(|e| e.error)
             .unwrap_or_else(|_| status.to_string());
-        Err(CoreError::network(format!("server refused: {msg}")))
+        if status.is_client_error()
+            && status != reqwest::StatusCode::REQUEST_TIMEOUT
+            && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            Err(CoreError::network(format!("{REFUSED}{msg}")))
+        } else {
+            Err(CoreError::network(format!("server error: {msg}")))
+        }
     }
 
     async fn sign_in(&self) -> Result<String> {

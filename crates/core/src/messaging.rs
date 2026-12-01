@@ -23,8 +23,8 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::error::{CoreError, Result};
-use crate::net::{check_server_url, Delivery};
-use crate::store::{LocalData, Store, StoredConversation};
+use crate::net::{check_server_url, is_refusal, Delivery};
+use crate::store::{DirLock, LocalData, Outbound, OutboundKind, Store, StoredConversation};
 use crate::types::*;
 
 /// Messages with no receipt after this long are marked failed. Matches the server's
@@ -109,9 +109,11 @@ fn summary(c: &StoredConversation) -> ConversationSummary {
     }
 }
 
-/// Marks sent messages with no receipt after [`DELIVERY_TIMEOUT_MS`] as failed.
-/// Returns the ones it changed.
-fn expire(data: &mut LocalData, now: u64) -> Vec<Message> {
+/// Marks sent messages with no receipt after [`DELIVERY_TIMEOUT_MS`] as failed, and
+/// gives up on anything that has sat in the outbox that long (the server would have
+/// dropped it by now anyway). Returns the messages it changed, and whether anything
+/// changed at all.
+fn expire(data: &mut LocalData, now: u64) -> (Vec<Message>, bool) {
     let mut changed = Vec::new();
     for m in &mut data.messages {
         if m.delivery == Some(DeliveryStatus::Sent)
@@ -121,7 +123,23 @@ fn expire(data: &mut LocalData, now: u64) -> Vec<Message> {
             changed.push(m.clone());
         }
     }
-    changed
+    let before = data.outbox.len();
+    data.outbox.retain(|o| match &o.kind {
+        OutboundKind::Text { message } => !changed.iter().any(|m| &m.id == message),
+        _ => now.saturating_sub(o.queued_at_ms) <= DELIVERY_TIMEOUT_MS,
+    });
+    let any = !changed.is_empty() || data.outbox.len() != before;
+    (changed, any)
+}
+
+/// Marks a queued text failed (unless a receipt already says it arrived) and returns it.
+fn fail_message(data: &mut LocalData, id: &MessageId) -> Option<Message> {
+    let m = data.messages.iter_mut().find(|m| &m.id == id)?;
+    if m.delivery == Some(DeliveryStatus::Sent) {
+        m.delivery = Some(DeliveryStatus::Failed);
+        return Some(m.clone());
+    }
+    None
 }
 
 /// State shared by the API calls and the background sync task.
@@ -129,6 +147,8 @@ struct Shared {
     state: Mutex<State>,
     delivery: StdMutex<Arc<Delivery>>,
     events: broadcast::Sender<CoreEvent>,
+    /// One outbox flush at a time, so nothing is posted twice.
+    flushing: Mutex<()>,
 }
 
 struct State {
@@ -137,12 +157,35 @@ struct State {
     store: Store,
     me: AccountId,
     my_device: String,
+    /// Set when the device locks or the identity is removed. Nothing is written after.
+    closed: bool,
 }
 
 impl State {
     fn persist(&mut self) -> Result<()> {
+        if self.closed {
+            return Err(CoreError::invalid_state("this device is locked"));
+        }
         self.data.mls = self.mls.state();
         self.store.save(&self.data)
+    }
+
+    /// Adds a payload to the outbox. Saved with the next `persist`.
+    fn queue(&mut self, to: Vec<String>, payload: Vec<u8>, kind: OutboundKind) {
+        let seq = self
+            .data
+            .outbox
+            .iter()
+            .map(|o| o.seq)
+            .max()
+            .map_or(0, |s| s + 1);
+        self.data.outbox.push(Outbound {
+            seq,
+            to,
+            payload,
+            kind,
+            queued_at_ms: crate::core::now_ms(),
+        });
     }
 
     fn conversation_mut(&mut self, id: &ConversationId) -> Result<&mut StoredConversation> {
@@ -185,11 +228,14 @@ impl State {
     }
 }
 
-/// The messaging half of an unlocked device. Dropping it stops background sync.
+/// The messaging half of an unlocked device. [`close`](Self::close) it on lock;
+/// dropping it also stops background sync.
 pub struct Messenger {
     shared: Arc<Shared>,
     sync: StdMutex<Option<JoinHandle<()>>>,
     rt: tokio::runtime::Handle,
+    /// Keeps other instances off this data folder until closed.
+    dir_lock: StdMutex<Option<DirLock>>,
 }
 
 impl std::fmt::Debug for Messenger {
@@ -216,6 +262,7 @@ impl Messenger {
         events: broadcast::Sender<CoreEvent>,
         rt: tokio::runtime::Handle,
     ) -> Result<Self> {
+        let dir_lock = DirLock::acquire(data_dir)?;
         let store = Store::new(data_dir, local_key);
         let mut data = store.load()?;
         let mls = sotto_mls::Client::new(
@@ -236,18 +283,38 @@ impl Messenger {
             store,
             me: AccountId::new(contents.account_key.account_id()),
             my_device: contents.device_key.public().id(),
+            closed: false,
         };
         let m = Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(state),
                 delivery: StdMutex::new(Arc::new(delivery)),
                 events,
+                flushing: Mutex::new(()),
             }),
             sync: StdMutex::new(None),
             rt,
+            dir_lock: StdMutex::new(Some(dir_lock)),
         };
         m.restart_sync();
         Ok(m)
+    }
+
+    /// Stops sync, waits for any call that is mid-write, and refuses all writes after.
+    /// A call still holding this messenger (say, waiting on the server) can finish its
+    /// request but can no longer touch the local database. Then lets go of the data
+    /// folder, so it can be deleted or opened again.
+    pub async fn close(&self) {
+        if let Some(h) = self.sync.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            h.abort();
+        }
+        self.shared.state.lock().await.closed = true;
+        drop(
+            self.dir_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take(),
+        );
     }
 
     fn restart_sync(&self) {
@@ -342,7 +409,9 @@ impl Messenger {
             .mls
             .create_group(&verified)
             .map_err(|e| CoreError::storage(e.to_string()))?;
-        delivery.send(&devices, &welcome).await?;
+        // The group, the conversation and the Welcome are saved together before
+        // anything is sent; the outbox then delivers the Welcome, retrying if needed.
+        st.queue(devices, welcome, OutboundKind::Welcome);
         let now = crate::core::now_ms();
         let conv = StoredConversation {
             id: dm_id(&peer),
@@ -358,6 +427,8 @@ impl Messenger {
         drop(st);
         self.shared
             .emit(CoreEvent::ConversationChanged { id: s.id.clone() });
+        // If this fails the Welcome stays queued and sync sends it later.
+        let _ = self.shared.flush().await;
         Ok(s)
     }
 
@@ -371,7 +442,7 @@ impl Messenger {
         let conv = st.conversation_mut(conversation)?;
         let had_unread = conv.unread > 0;
         conv.unread = 0;
-        let expired = expire(&mut st.data, crate::core::now_ms());
+        let (_, expired) = expire(&mut st.data, crate::core::now_ms());
         let all: Vec<&Message> = st
             .data
             .messages
@@ -386,7 +457,7 @@ impl Messenger {
             .iter()
             .map(|m| (*m).clone())
             .collect();
-        if had_unread || !expired.is_empty() {
+        if had_unread || expired {
             st.persist()?;
         }
         Ok(out)
@@ -422,9 +493,16 @@ impl Messenger {
         };
         st.data.messages.push(message.clone());
         st.conversation_mut(conversation)?.last_activity_ms = Some(now);
+        st.queue(
+            to,
+            ct,
+            OutboundKind::Text {
+                message: message.id.clone(),
+            },
+        );
         st.persist()?;
         drop(st);
-        self.deliver(message, &to, &ct).await
+        self.deliver(&message.id).await
     }
 
     /// Sends a failed message again, with the same ID.
@@ -458,29 +536,33 @@ impl Messenger {
         message.sent_at_ms = crate::core::now_ms();
         message.delivery = Some(DeliveryStatus::Sent);
         set_message(&mut st.data, &message);
+        st.queue(
+            to,
+            ct,
+            OutboundKind::Text {
+                message: id.clone(),
+            },
+        );
         st.persist()?;
         drop(st);
-        let m = self.deliver(message, &to, &ct).await?;
+        let m = self.deliver(id).await?;
         self.shared
             .emit(CoreEvent::MessageUpdated { message: m.clone() });
         Ok(m)
     }
 
-    /// Posts ciphertext; on failure marks the message failed (it stays retryable).
-    async fn deliver(&self, mut message: Message, to: &[String], ct: &[u8]) -> Result<Message> {
-        if self.delivery().send(to, ct).await.is_err() {
-            message.delivery = Some(DeliveryStatus::Failed);
-            let mut st = self.shared.state.lock().await;
-            // A receipt can't have arrived for a message the server never took, but
-            // don't downgrade one if it somehow did.
-            if let Some(m) = st.data.messages.iter_mut().find(|m| m.id == message.id) {
-                if m.delivery == Some(DeliveryStatus::Sent) {
-                    m.delivery = Some(DeliveryStatus::Failed);
-                }
-            }
-            st.persist()?;
-        }
-        Ok(message)
+    /// Flushes the outbox (which marks the message failed if the server can't be
+    /// reached), then returns the message as stored, so a receipt that raced the send
+    /// is reflected.
+    async fn deliver(&self, id: &MessageId) -> Result<Message> {
+        let _ = self.shared.flush().await;
+        let st = self.shared.state.lock().await;
+        st.data
+            .messages
+            .iter()
+            .find(|m| &m.id == id)
+            .cloned()
+            .ok_or_else(|| CoreError::storage("sent message went missing"))
     }
 }
 
@@ -501,6 +583,82 @@ impl Shared {
     fn emit(&self, e: CoreEvent) {
         // No subscribers is fine.
         let _ = self.events.send(e);
+    }
+
+    /// Posts the outbox in order. A payload leaves the outbox only once the server has
+    /// it (or has refused it for good). If the server can't be reached, queued texts
+    /// are marked failed, as promised to the user, and can be retried; Welcomes and
+    /// receipts stay queued for the next attempt.
+    async fn flush(&self) -> Result<()> {
+        let _one = self.flushing.lock().await;
+        loop {
+            let next = {
+                let st = self.state.lock().await;
+                if st.closed {
+                    return Ok(());
+                }
+                st.data.outbox.first().cloned()
+            };
+            let Some(item) = next else {
+                return Ok(());
+            };
+            let sent = self.delivery().send(&item.to, &item.payload).await;
+            let mut st = self.state.lock().await;
+            let mut updated = Vec::new();
+            match &sent {
+                Ok(()) => st.data.outbox.retain(|o| o.seq != item.seq),
+                Err(e) if is_refusal(e) => {
+                    st.data.outbox.retain(|o| o.seq != item.seq);
+                    if let OutboundKind::Text { message } = &item.kind {
+                        updated.extend(fail_message(&mut st.data, message));
+                    }
+                }
+                Err(_) => {
+                    let texts: Vec<MessageId> = st
+                        .data
+                        .outbox
+                        .iter()
+                        .filter_map(|o| match &o.kind {
+                            OutboundKind::Text { message } => Some(message.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    st.data
+                        .outbox
+                        .retain(|o| !matches!(o.kind, OutboundKind::Text { .. }));
+                    for id in &texts {
+                        updated.extend(fail_message(&mut st.data, id));
+                    }
+                }
+            }
+            st.persist()?;
+            drop(st);
+            for message in updated {
+                self.emit(CoreEvent::MessageUpdated { message });
+            }
+            if let Err(e) = sent {
+                if !is_refusal(&e) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Local upkeep that doesn't depend on mail arriving: the 30-day delivery timeout.
+    async fn maintain(&self) -> Result<()> {
+        let mut st = self.state.lock().await;
+        if st.closed {
+            return Ok(());
+        }
+        let (changed, any) = expire(&mut st.data, crate::core::now_ms());
+        if any {
+            st.persist()?;
+        }
+        drop(st);
+        for message in changed {
+            self.emit(CoreEvent::MessageUpdated { message });
+        }
+        Ok(())
     }
 
     /// Tops up this device's key packages on the server. The new secrets are saved
@@ -524,11 +682,11 @@ impl Shared {
         Ok(())
     }
 
-    /// Decrypts a batch from the mailbox, saves the result, then acknowledges the batch
-    /// (so the server deletes it) and sends receipts.
+    /// Decrypts a batch from the mailbox and saves the result with the receipts it calls
+    /// for in the outbox, then acknowledges the batch (so the server deletes it) and
+    /// sends the receipts.
     async fn handle(&self, batch: Vec<crate::net::Incoming>) -> Result<()> {
         let mut events = Vec::new();
-        let mut outgoing: Vec<(Vec<String>, Vec<u8>)> = Vec::new();
         let mut joined = false;
         let ids: Vec<String> = batch.iter().map(|i| i.id.clone()).collect();
         {
@@ -550,18 +708,10 @@ impl Shared {
                         group,
                         sender,
                         plaintext,
-                    } => on_application(
-                        &mut st,
-                        &group,
-                        &sender,
-                        &plaintext,
-                        &mut events,
-                        &mut outgoing,
-                    ),
-                    Received::Handshake { .. } => {}
+                    } => on_application(&mut st, &group, &sender, &plaintext, &mut events),
                 }
             }
-            for m in expire(&mut st.data, crate::core::now_ms()) {
+            for m in expire(&mut st.data, crate::core::now_ms()).0 {
                 events.push(CoreEvent::MessageUpdated { message: m });
             }
             st.persist()?;
@@ -569,11 +719,8 @@ impl Shared {
         for e in events {
             self.emit(e);
         }
-        let delivery = self.delivery();
-        delivery.ack(&ids).await?;
-        for (to, ct) in outgoing {
-            delivery.send(&to, &ct).await?;
-        }
+        self.delivery().ack(&ids).await?;
+        self.flush().await?;
         if joined {
             // A Welcome used up one of our key packages.
             self.replenish().await?;
@@ -624,7 +771,6 @@ fn on_application(
     sender: &sotto_identity::DeviceCertificate,
     plaintext: &[u8],
     events: &mut Vec<CoreEvent>,
-    outgoing: &mut Vec<(Vec<String>, Vec<u8>)>,
 ) {
     let Ok(env) = serde_json::from_slice::<Envelope>(plaintext) else {
         return;
@@ -671,7 +817,7 @@ fn on_application(
             // Receipt on the group it came in on, to everyone else in it.
             let receipt = Envelope::new(Body::Receipt { ids: vec![id] }).encode();
             if let (Ok(ct), Ok(to)) = (st.mls.encrypt(group, &receipt), st.recipients(group)) {
-                outgoing.push((to, ct));
+                st.queue(to, ct, OutboundKind::Receipt);
             }
         }
         Body::Receipt { ids } => {
@@ -705,9 +851,12 @@ async fn sync_loop(shared: Arc<Shared>) {
     };
     loop {
         let delivery = shared.delivery();
+        let _ = shared.maintain().await;
         let result = async {
             delivery.connect().await?;
             shared.replenish().await?;
+            // Anything left over from before (a crash, a lock, being offline).
+            shared.flush().await?;
             Ok::<_, CoreError>(())
         }
         .await;
@@ -721,10 +870,12 @@ async fn sync_loop(shared: Arc<Shared>) {
         backoff = Duration::from_secs(1);
         loop {
             let r = match delivery.fetch(FETCH_WAIT).await {
-                Ok(batch) if batch.is_empty() => Ok(()),
+                Ok(batch) if batch.is_empty() => shared.flush().await,
                 Ok(batch) => shared.handle(batch).await,
                 Err(e) => Err(e),
             };
+            // Expiry runs on a clock, not only when mail arrives.
+            let _ = shared.maintain().await;
             if let Err(e) = r {
                 set(&shared, false, Some(e.to_string()));
                 tokio::time::sleep(backoff).await;
@@ -778,7 +929,8 @@ mod tests {
             ],
             ..LocalData::default()
         };
-        let changed = expire(&mut data, now);
+        let (changed, any) = expire(&mut data, now);
+        assert!(any);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].id.as_str(), "old");
         assert_eq!(data.messages[0].delivery, Some(DeliveryStatus::Failed));

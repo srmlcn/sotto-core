@@ -304,7 +304,9 @@ impl Core {
     pub async fn lock(&self) -> Result<()> {
         let mut session = self.session.lock().await;
         if matches!(*session, Session::Unlocked(_)) {
-            *session = Session::Empty;
+            if let Session::Unlocked(u) = std::mem::replace(&mut *session, Session::Empty) {
+                u.messenger.close().await;
+            }
         }
         Ok(())
     }
@@ -315,7 +317,10 @@ impl Core {
     /// user confirm. Works while locked, for a forgotten passphrase.
     pub async fn remove_identity(&self) -> Result<()> {
         let mut session = self.session.lock().await;
-        *session = Session::Empty;
+        if let Session::Unlocked(u) = std::mem::replace(&mut *session, Session::Empty) {
+            // No write from a call still in flight can land after the delete below.
+            u.messenger.close().await;
+        }
         remove_if_exists(&self.vault_path())?;
         remove_if_exists(&self.config.data_dir.join(STORE_FILE))?;
         Ok(())
