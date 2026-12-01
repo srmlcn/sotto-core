@@ -863,6 +863,15 @@ fn on_application(
     }
 }
 
+/// What to tell the user about a connection problem: the network error's own words,
+/// without the "network error:" prefix.
+fn detail(e: &CoreError) -> String {
+    match e {
+        CoreError::Network { message } => message.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Keeps this device connected: signs in, keeps key packages topped up, long-polls the
 /// mailbox, and reports connection changes. Retries with backoff forever; aborted
 /// when the device locks.
@@ -891,7 +900,7 @@ async fn sync_loop(shared: Arc<Shared>) {
         }
         .await;
         if let Err(e) = result {
-            set(&shared, false, Some(e.to_string()));
+            set(&shared, false, Some(detail(&e)));
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
             continue;
@@ -907,7 +916,7 @@ async fn sync_loop(shared: Arc<Shared>) {
             // Expiry runs on a clock, not only when mail arrives.
             let _ = shared.maintain().await;
             if let Err(e) = r {
-                set(&shared, false, Some(e.to_string()));
+                set(&shared, false, Some(detail(&e)));
                 tokio::time::sleep(backoff).await;
                 break;
             }
