@@ -2505,7 +2505,7 @@ dependencies = [
 [[package]]
 name = "sotto-delivery"
 version = "0.1.0"
-source = "git+https://github.com/srmlcn/sotto-server?rev=eb72655f9dec5803b0f5de8289e882c2e1001abf#eb72655f9dec5803b0f5de8289e882c2e1001abf"
+source = "git+https://github.com/srmlcn/sotto-server?rev=dd7f9ae061df8396bca8205790aa4922ef5e3999#dd7f9ae061df8396bca8205790aa4922ef5e3999"
 dependencies = [
  "axum",
  "base64 0.22.1",

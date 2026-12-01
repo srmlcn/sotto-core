@@ -37,4 +37,4 @@ tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }
 axum = "0.8"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
-sotto-delivery = { git = "https://github.com/srmlcn/sotto-server", rev = "eb72655f9dec5803b0f5de8289e882c2e1001abf" }
+sotto-delivery = { git = "https://github.com/srmlcn/sotto-server", rev = "dd7f9ae061df8396bca8205790aa4922ef5e3999" }
