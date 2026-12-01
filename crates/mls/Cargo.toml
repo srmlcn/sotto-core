@@ -1,0 +1,20 @@
+[package]
+name = "sotto-mls"
+description = "Sotto's MLS layer: OpenMLS with device keys as signers and device certificates as credentials."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+openmls = "0.9"
+openmls_rust_crypto = "0.6"
+openmls_memory_storage = "0.6"
+openmls_traits = "0.6"
+sotto-identity = { path = "../identity" }
+serde_json = "1"
+thiserror = "2"

@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/identity"]
+members = ["crates/core", "crates/identity", "crates/mls"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/srmlcn/sotto-core"
 

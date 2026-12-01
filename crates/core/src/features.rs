@@ -123,10 +123,10 @@ registry! {
         "P-256 device keys in Secure Enclave / TPM / StrongBox, unlocked by biometrics or PIN. Until then, keys are sealed with a passphrase (Argon2id).";
     AnonymousAccount     => "identity.anonymous",     "Anonymous account",              Mvp,   Some(2),  Working,
         "Account is a public key; no phone number or email. Optional usernames arrive with key transparency.";
-    LocalStorage         => "storage.local-db",       "Encrypted local database",       Mvp,   Some(3),  Stub,
-        "SQLCipher database (messages, settings, MLS state) wrapped by the device key.";
-    DirectMessages       => "messaging.dm",           "Direct messages",                Mvp,   Some(3),  Stub,
-        "MLS-encrypted DMs (2-member groups) through the delivery service.";
+    LocalStorage         => "storage.local-db",       "Encrypted local database",       Mvp,   Some(3),  Working,
+        "Messages, settings and MLS state, encrypted on disk with this device's local key (XChaCha20-Poly1305).";
+    DirectMessages       => "messaging.dm",           "Direct messages",                Mvp,   Some(3),  Working,
+        "MLS-encrypted DMs (2-member groups) through the delivery service, with encrypted delivery receipts.";
     KeyTransparency      => "trust.key-transparency", "Key transparency",               Mvp,   Some(4),  Stub,
         "Append-only key log with client proof checks; blocks silent key substitution.";
     Groups               => "messaging.groups",       "Groups (up to 100)",             Mvp,   Some(5),  Stub,
@@ -159,8 +159,8 @@ registry! {
         "Timers enforced by clients.";
     HistoryBackup        => "storage.history-backup", "Encrypted history backup",       V1,    None,     Stub,
         "History for new devices, encrypted with a key only your devices hold.";
-    SelfHosting          => "server.self-hosting",    "Self-hosted server package",     V1,    None,     Stub,
-        "Docker + single binary; point the app at your own server.";
+    SelfHosting          => "server.self-hosting",    "Self-hosted server package",     V1,    None,     Working,
+        "Point the app at any Sotto server. The server is one binary today; a Docker package comes later.";
     RemoteAttestation    => "trust.attestation",      "Remote attestation",             Later, None,     NotStarted,
         "Proves the delivery service runs the published code.";
     LargeCommunities     => "community.large",        "Large communities (1,000+)",     Later, None,     NotStarted,

@@ -11,12 +11,30 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
+data-encoding = "2"
+# QUIC to the delivery server. rustls with ring: pure Rust plus a C/asm crypto core
+# that builds on every platform without cmake or NASM. No system OpenSSL.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc", "ring", "std"] }
+webpki-roots = "1"
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sotto-identity = { path = "../identity" }
+sotto-mls = { path = "../mls" }
 thiserror = "2"
-tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "net"] }
+zeroize = "1"
 
 [dev-dependencies]
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }
+# The end-to-end test (tests/dm.rs) runs the real delivery service in-process. Test
+# only: nothing server-side ships in the client.
+axum = "0.8"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+sotto-delivery = { git = "https://github.com/srmlcn/sotto-server", rev = "dd7f9ae061df8396bca8205790aa4922ef5e3999" }

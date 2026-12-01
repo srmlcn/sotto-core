@@ -38,6 +38,15 @@ impl DeviceKey {
         )
     }
 
+    /// Signs `message` with ECDSA P-256 / SHA-256 and returns the DER-encoded signature
+    /// (the encoding MLS and the delivery service expect). Callers prefix their own
+    /// domain separator so a signature for one purpose can't be replayed for another.
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        use p256::ecdsa::signature::Signer;
+        let sig: p256::ecdsa::Signature = self.0.sign(message);
+        sig.to_der().as_bytes().to_vec()
+    }
+
     pub(crate) fn to_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
         Zeroizing::new(self.0.to_bytes().to_vec())
     }
@@ -65,6 +74,26 @@ pub struct DevicePublicKey(Vec<u8>);
 impl DevicePublicKey {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// The same key as an uncompressed SEC1 point (65 bytes), the form MLS leaf nodes use.
+    pub fn to_uncompressed(&self) -> Vec<u8> {
+        VerifyingKey::from_sec1_bytes(&self.0)
+            .expect("checked on construction")
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// Whether `sec1` (compressed or uncompressed) is this same public key.
+    pub fn matches_sec1(&self, sec1: &[u8]) -> bool {
+        match (
+            VerifyingKey::from_sec1_bytes(&self.0),
+            VerifyingKey::from_sec1_bytes(sec1),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
     }
 
     /// Device ID: base32 of the first 10 bytes of SHA-256 of the key (16 characters).
@@ -203,5 +232,20 @@ mod tests {
         assert_eq!(back.public(), k.public());
         assert_eq!(k.public().as_bytes().len(), 33);
         assert_eq!(k.public().id().len(), 16);
+    }
+
+    #[test]
+    fn signatures_verify_and_key_forms_match() {
+        use p256::ecdsa::signature::Verifier;
+        let k = DeviceKey::generate().unwrap();
+        let sig = k.sign(b"hello");
+        let vk = VerifyingKey::from_sec1_bytes(k.public().as_bytes()).unwrap();
+        let sig = p256::ecdsa::Signature::from_der(&sig).unwrap();
+        vk.verify(b"hello", &sig).unwrap();
+        assert!(vk.verify(b"hellO", &sig).is_err());
+        let full = k.public().to_uncompressed();
+        assert_eq!(full.len(), 65);
+        assert!(k.public().matches_sec1(&full));
+        assert!(!DeviceKey::generate().unwrap().public().matches_sec1(&full));
     }
 }

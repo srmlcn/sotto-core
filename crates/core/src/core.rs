@@ -14,6 +14,8 @@ use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 
 use crate::error::{CoreError, Result};
 use crate::features::{all_features, Feature, FeatureInfo};
+use crate::messaging::Messenger;
+use crate::store::{DirLock, STORE_FILE};
 use crate::types::*;
 
 /// Capacity of the event channel each subscriber gets before it starts lagging.
@@ -84,14 +86,17 @@ struct Pending {
 struct Unlocked {
     contents: VaultContents,
     safety_number: String,
+    /// Conversations, settings and the sync task. Dropped (and sync stopped) on lock.
+    messenger: Arc<Messenger>,
 }
 
 impl Unlocked {
-    fn new(contents: VaultContents) -> Self {
+    fn new(contents: VaultContents, messenger: Messenger) -> Self {
         let safety_number = contents.account_key.safety_number();
         Self {
             contents,
             safety_number,
+            messenger: Arc::new(messenger),
         }
     }
 
@@ -118,7 +123,7 @@ fn stub<T>(feature: Feature, operation: &'static str) -> Result<T> {
     Err(CoreError::not_implemented(feature, operation))
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -161,8 +166,8 @@ impl Core {
         env!("CARGO_PKG_VERSION")
     }
 
-    /// Stream of things that happen without the UI asking (incoming messages, transfer
-    /// progress, trust warnings). Nothing is emitted until messaging lands.
+    /// Stream of things that happen without the UI asking: incoming messages, delivery
+    /// receipts, connection changes (and later transfer progress, trust warnings).
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.events.subscribe()
     }
@@ -279,10 +284,14 @@ impl Core {
         if !path.exists() {
             return Err(CoreError::invalid_state("this device has no identity yet"));
         }
+        let data_dir = self.config.data_dir.clone();
+        let events = self.events.clone();
+        let rt = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || -> Result<Profile> {
             let bytes = std::fs::read(&path).map_err(sotto_identity::Error::from)?;
-            let (contents, _local_key) = vault::open_with_passphrase(&bytes, &passphrase)?;
-            let unlocked = Unlocked::new(contents);
+            let (contents, local_key) = vault::open_with_passphrase(&bytes, &passphrase)?;
+            let messenger = Messenger::open(&contents, local_key, &data_dir, events, rt)?;
+            let unlocked = Unlocked::new(contents, messenger);
             let profile = unlocked.profile();
             *session = Session::Unlocked(Box::new(unlocked));
             Ok(profile)
@@ -295,22 +304,28 @@ impl Core {
     pub async fn lock(&self) -> Result<()> {
         let mut session = self.session.lock().await;
         if matches!(*session, Session::Unlocked(_)) {
-            *session = Session::Empty;
+            if let Session::Unlocked(u) = std::mem::replace(&mut *session, Session::Empty) {
+                u.messenger.close().await;
+            }
         }
         Ok(())
     }
 
-    /// Deletes this device's identity file and forgets everything in memory. The account
-    /// itself survives in the recovery phrase; without the phrase it is gone for good, so
-    /// UIs must make the user confirm. Works while locked, for a forgotten passphrase.
+    /// Deletes this device's identity and its local database (conversations and
+    /// history) and forgets everything in memory. The account itself survives in the
+    /// recovery phrase; without the phrase it is gone for good, so UIs must make the
+    /// user confirm. Works while locked, for a forgotten passphrase.
     pub async fn remove_identity(&self) -> Result<()> {
         let mut session = self.session.lock().await;
-        match std::fs::remove_file(self.vault_path()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(CoreError::storage(e.to_string())),
+        if let Session::Unlocked(u) = std::mem::replace(&mut *session, Session::Empty) {
+            // No write from a call still in flight can land after the delete below.
+            u.messenger.close().await;
         }
-        *session = Session::Empty;
+        // Refused while another instance has this folder open, and held across both
+        // deletes so none can open it halfway.
+        let _folder = DirLock::acquire(&self.config.data_dir)?;
+        remove_if_exists(&self.vault_path())?;
+        remove_if_exists(&self.config.data_dir.join(STORE_FILE))?;
         Ok(())
     }
 
@@ -380,16 +395,27 @@ impl Core {
     ) -> Result<Profile> {
         let path = self.vault_path();
         let cost = self.config.kdf_cost;
+        let data_dir = self.config.data_dir.clone();
+        let events = self.events.clone();
+        let rt = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || -> Result<Profile> {
-            let bytes = vault::seal_with_passphrase(&contents, &passphrase, cost)?;
+            let (bytes, local_key) = vault::seal_with_passphrase(&contents, &passphrase, cost)?;
             vault::write_new_file(&path, &bytes)?;
-            let unlocked = Unlocked::new(contents);
+            // A local database left behind by an earlier identity can't be opened with
+            // the new key; it holds nothing this identity can use.
+            remove_if_exists(&data_dir.join(STORE_FILE))?;
+            let messenger = Messenger::open(&contents, local_key, &data_dir, events, rt)?;
+            let unlocked = Unlocked::new(contents, messenger);
             let profile = unlocked.profile();
             *session = Session::Unlocked(Box::new(unlocked));
             Ok(profile)
         })
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?
+    }
+
+    async fn messenger(&self) -> Result<Arc<Messenger>> {
+        self.unlocked(|u| u.messenger.clone()).await
     }
 
     async fn unlocked<T>(&self, f: impl FnOnce(&Unlocked) -> T) -> Result<T> {
@@ -450,31 +476,44 @@ impl Core {
 
     // ---- Direct messages (milestone 3) ------------------------------------------------
 
+    /// This device's DMs, most recently active first.
     pub async fn conversations(&self) -> Result<Vec<ConversationSummary>> {
-        stub(Feature::DirectMessages, "conversations")
+        Ok(self.messenger().await?.conversations().await)
     }
 
+    /// Opens a DM with an account ID (or returns the existing one). Until usernames
+    /// arrive with key transparency, people swap account IDs (Settings → My account).
+    /// Fails if that account has no device on this server yet.
     pub async fn start_dm(&self, contact: AccountId) -> Result<ConversationSummary> {
-        let _ = contact;
-        stub(Feature::DirectMessages, "start_dm")
+        self.messenger().await?.start_dm(contact.as_str()).await
     }
 
+    /// Up to `limit` messages before `before` (or the newest), oldest first. Marks the
+    /// conversation read.
     pub async fn messages(
         &self,
         conversation: ConversationId,
         before: Option<MessageId>,
         limit: u32,
     ) -> Result<Vec<Message>> {
-        let _ = (conversation, before, limit);
-        stub(Feature::DirectMessages, "messages")
+        self.messenger()
+            .await?
+            .messages(&conversation, before.as_ref(), limit)
+            .await
     }
 
+    /// Encrypts and sends a text message. If the server can't be reached the message is
+    /// kept with [`DeliveryStatus::Failed`] rather than returning an error.
     pub async fn send_text(&self, conversation: ConversationId, text: String) -> Result<Message> {
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Err(CoreError::invalid_input("message is empty"));
         }
-        let _ = conversation;
-        stub(Feature::DirectMessages, "send_text")
+        self.messenger().await?.send_text(&conversation, text).await
+    }
+
+    /// Sends a [`DeliveryStatus::Failed`] message again.
+    pub async fn retry_message(&self, message: MessageId) -> Result<Message> {
+        self.messenger().await?.retry(&message).await
     }
 
     // ---- Message extras and disappearing messages (v1) -----------------------------
@@ -676,18 +715,23 @@ impl Core {
 
     // ---- Settings and backup -----------------------------------------------------------
 
+    /// This device's settings, from the encrypted local database.
     pub async fn settings(&self) -> Result<Settings> {
-        stub(Feature::LocalStorage, "settings")
+        Ok(self.messenger().await?.settings().await)
     }
 
+    /// Saves settings. Changing the server reconnects.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings> {
-        let _ = settings;
-        stub(Feature::LocalStorage, "update_settings")
+        self.messenger().await?.update_settings(settings).await
     }
 
+    /// Points this device at another delivery server, e.g. a self-hosted one:
+    /// `sotto://host:port`, optionally `#<key pin>`.
     pub async fn set_server_url(&self, url: String) -> Result<()> {
-        let _ = url;
-        stub(Feature::SelfHosting, "set_server_url")
+        let m = self.messenger().await?;
+        let mut settings = m.settings().await;
+        settings.server_url = url;
+        m.update_settings(settings).await.map(|_| ())
     }
 
     pub async fn export_history_backup(&self, path: PathBuf) -> Result<()> {
@@ -698,5 +742,13 @@ impl Core {
     pub async fn import_history_backup(&self, path: PathBuf) -> Result<()> {
         let _ = path;
         stub(Feature::HistoryBackup, "import_history_backup")
+    }
+}
+
+fn remove_if_exists(path: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::storage(e.to_string())),
     }
 }
