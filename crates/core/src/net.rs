@@ -267,7 +267,13 @@ impl ServerAddress {
 
     /// On this machine, where trusting the first key seen is safe enough.
     pub fn is_loopback(&self) -> bool {
-        matches!(self.host.as_str(), "localhost" | "::1") || self.host.starts_with("127.")
+        // Only literal loopback addresses (and the name `localhost`): a DNS name like
+        // `127.example.com` can point anywhere.
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
     }
 }
 
@@ -853,6 +859,12 @@ mod tests {
         assert_eq!(p.pin.as_deref(), Some(pin.as_str()));
         assert_eq!(p.base(), "sotto://chat.example.org:8787");
         assert!(!p.is_loopback());
+        for host in ["sotto://127.attacker.example", "sotto://localhost.evil.org"] {
+            assert!(!ServerAddress::parse(host).unwrap().is_loopback(), "{host}");
+        }
+        for host in ["sotto://127.0.0.2", "sotto://[::1]", "sotto://LOCALHOST"] {
+            assert!(ServerAddress::parse(host).unwrap().is_loopback(), "{host}");
+        }
         assert_eq!(
             check_server_url("sotto://[::1]:8787").unwrap(),
             "sotto://[::1]:8787"

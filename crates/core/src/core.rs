@@ -15,7 +15,7 @@ use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 use crate::error::{CoreError, Result};
 use crate::features::{all_features, Feature, FeatureInfo};
 use crate::messaging::Messenger;
-use crate::store::STORE_FILE;
+use crate::store::{DirLock, STORE_FILE};
 use crate::types::*;
 
 /// Capacity of the event channel each subscriber gets before it starts lagging.
@@ -321,6 +321,9 @@ impl Core {
             // No write from a call still in flight can land after the delete below.
             u.messenger.close().await;
         }
+        // Refused while another instance has this folder open, and held across both
+        // deletes so none can open it halfway.
+        let _folder = DirLock::acquire(&self.config.data_dir)?;
         remove_if_exists(&self.vault_path())?;
         remove_if_exists(&self.config.data_dir.join(STORE_FILE))?;
         Ok(())

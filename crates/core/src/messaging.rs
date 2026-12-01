@@ -34,6 +34,8 @@ pub const DELIVERY_TIMEOUT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Keep at least this many key packages on the server; top up to `KEY_PACKAGE_TARGET`.
 const KEY_PACKAGE_LOW: usize = 10;
 const KEY_PACKAGE_TARGET: usize = 20;
+/// How often a connected device checks its key-package stock on the server.
+const KEY_PACKAGE_CHECK: Duration = Duration::from_secs(5 * 60);
 
 /// Long-poll window for the mailbox.
 const FETCH_WAIT: Duration = Duration::from_secs(25);
@@ -149,6 +151,10 @@ struct Shared {
     events: broadcast::Sender<CoreEvent>,
     /// One outbox flush at a time, so nothing is posted twice.
     flushing: Mutex<()>,
+    /// Keeps other instances off this data folder. It lives as long as anything that
+    /// can still write (the sync task included), unless [`Messenger::close`] takes it
+    /// after closing the state.
+    dir_lock: StdMutex<Option<DirLock>>,
 }
 
 struct State {
@@ -167,7 +173,28 @@ impl State {
             return Err(CoreError::invalid_state("this device is locked"));
         }
         self.data.mls = self.mls.state();
-        self.store.save(&self.data)
+        let saved = self.store.save(&self.data);
+        if saved.is_err() {
+            self.roll_back();
+        }
+        saved
+    }
+
+    /// Puts the in-memory state back to what's on disk after a failed save, so nothing
+    /// unsaved (outbox entries, MLS epochs) can reach the network. If even that fails,
+    /// closes, so nothing more happens until the device is unlocked again.
+    fn roll_back(&mut self) {
+        match self.store.load() {
+            Ok(mut data) => {
+                self.mls = sotto_mls::Client::new(
+                    self.mls.device_key().clone(),
+                    self.mls.certificate().clone(),
+                    std::mem::take(&mut data.mls),
+                );
+                self.data = data;
+            }
+            Err(_) => self.closed = true,
+        }
     }
 
     /// Adds a payload to the outbox. Saved with the next `persist`.
@@ -234,8 +261,6 @@ pub struct Messenger {
     shared: Arc<Shared>,
     sync: StdMutex<Option<JoinHandle<()>>>,
     rt: tokio::runtime::Handle,
-    /// Keeps other instances off this data folder until closed.
-    dir_lock: StdMutex<Option<DirLock>>,
 }
 
 impl std::fmt::Debug for Messenger {
@@ -294,10 +319,10 @@ impl Messenger {
                 delivery: StdMutex::new(Arc::new(delivery)),
                 events,
                 flushing: Mutex::new(()),
+                dir_lock: StdMutex::new(Some(dir_lock)),
             }),
             sync: StdMutex::new(None),
             rt,
-            dir_lock: StdMutex::new(Some(dir_lock)),
         };
         m.restart_sync();
         Ok(m)
@@ -313,7 +338,8 @@ impl Messenger {
         }
         self.shared.state.lock().await.closed = true;
         drop(
-            self.dir_lock
+            self.shared
+                .dir_lock
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take(),
@@ -385,17 +411,27 @@ impl Messenger {
             )
         })?;
         let peer = AccountId::new(key.account_id());
-        let mut st = self.shared.state.lock().await;
-        if peer == st.me {
-            return Err(CoreError::invalid_input(
-                "that's your own account ID; paste the other person's",
-            ));
+        {
+            let st = self.shared.state.lock().await;
+            if peer == st.me {
+                return Err(CoreError::invalid_input(
+                    "that's your own account ID; paste the other person's",
+                ));
+            }
+            if let Some(c) = st.data.conversations.iter().find(|c| c.peer == peer) {
+                return Ok(summary(c));
+            }
         }
+        // Not holding the state lock while waiting on the server.
+        let packages = self.delivery().claim_key_packages(peer.as_str()).await?;
+        let mut st = self.shared.state.lock().await;
+        if st.closed {
+            return Err(CoreError::invalid_state("this device is locked"));
+        }
+        // Opened meanwhile (by another call, or their Welcome arrived).
         if let Some(c) = st.data.conversations.iter().find(|c| c.peer == peer) {
             return Ok(summary(c));
         }
-        let delivery = self.delivery();
-        let packages = delivery.claim_key_packages(peer.as_str()).await?;
         let verified: Vec<_> = packages
             .iter()
             .filter_map(|kp| st.mls.verify_key_package(kp, &key).ok())
@@ -618,11 +654,19 @@ impl Shared {
             };
             let sent = self.delivery().send(&item.to, &item.payload).await;
             let mut st = self.state.lock().await;
+            if st.closed {
+                return Ok(());
+            }
             let mut updated = Vec::new();
+            // Matched on the whole item, not just its number: while the request was out
+            // the item may have expired and a new one taken its number.
+            let is_item = |o: &Outbound| o.seq == item.seq && o.payload == item.payload;
+            let still_queued = st.data.outbox.iter().any(is_item);
             match &sent {
-                Ok(()) => st.data.outbox.retain(|o| o.seq != item.seq),
+                _ if !still_queued => {}
+                Ok(()) => st.data.outbox.retain(|o| !is_item(o)),
                 Err(e) if is_refusal(e) => {
-                    st.data.outbox.retain(|o| o.seq != item.seq);
+                    st.data.outbox.retain(|o| !is_item(o));
                     if let OutboundKind::Text { message } = &item.kind {
                         updated.extend(fail_message(&mut st.data, message));
                     }
@@ -907,7 +951,17 @@ async fn sync_loop(shared: Arc<Shared>) {
         }
         set(&shared, true, None);
         backoff = Duration::from_secs(1);
+        let mut stock_checked = tokio::time::Instant::now();
         loop {
+            // Claims that never turned into a Welcome still use up key packages.
+            if stock_checked.elapsed() >= KEY_PACKAGE_CHECK {
+                stock_checked = tokio::time::Instant::now();
+                if let Err(e) = shared.replenish().await {
+                    set(&shared, false, Some(detail(&e)));
+                    tokio::time::sleep(backoff).await;
+                    break;
+                }
+            }
             let r = match delivery.fetch(FETCH_WAIT).await {
                 Ok(batch) if batch.is_empty() => shared.flush().await,
                 Ok(batch) => shared.handle(batch).await,
