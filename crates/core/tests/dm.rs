@@ -3,7 +3,8 @@
 //! shows only ciphertext.
 //!
 //! The delivery service (`sotto-delivery` from sotto-server) runs in-process on a
-//! random local port.
+//! random local port, over QUIC with a self-signed key, as the real binary does. Its
+//! debug view is served over plain HTTP on another local port.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -13,7 +14,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use sotto_core::types::*;
 use sotto_core::{Core, CoreConfig, CoreError, KdfCost};
-use sotto_delivery::{router, Config, Service};
+use sotto_delivery::quic::{self, Identity};
+use sotto_delivery::{debug_router, router, Config, Service};
 
 const CHEAP: KdfCost = KdfCost {
     memory_kib: 8 * 1024,
@@ -25,32 +27,71 @@ const CANARY: &str = "meet me at the old oak tree, 7pm, bring the map";
 
 struct Server {
     url: String,
+    debug_url: String,
+    pin: String,
     service: Arc<Service>,
+    endpoint: quinn::Endpoint,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Server {
     async fn start() -> Self {
-        Self::start_on("127.0.0.1:0").await
+        Self::start_on(
+            "127.0.0.1:0".parse().unwrap(),
+            Identity::generate().unwrap(),
+        )
+        .await
     }
 
-    async fn start_on(addr: &str) -> Self {
+    async fn start_on(addr: std::net::SocketAddr, id: Identity) -> Self {
         let service = Service::new(Config {
             debug_view: true,
             ..Config::default()
         });
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = router(service.clone());
-        let task = tokio::spawn(async move {
+        // A just-closed endpoint can take a moment to let go of its port.
+        let mut tries = 0;
+        let endpoint = loop {
+            match quic::endpoint(addr, &id) {
+                Ok(e) => break e,
+                Err(_) if tries < 40 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let url = format!("sotto://{}", endpoint.local_addr().unwrap());
+        let task = tokio::spawn(quic::serve(endpoint.clone(), router(service.clone())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let debug_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = debug_router(service.clone());
+        tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        Self { url, service, task }
+        Self {
+            url,
+            debug_url,
+            pin: id.pin.clone(),
+            service,
+            endpoint,
+            task,
+        }
+    }
+
+    /// Stops the server and tells connected clients.
+    async fn stop(self) -> std::net::SocketAddr {
+        let addr = self.endpoint.local_addr().unwrap();
+        self.endpoint.close(0u32.into(), b"bye");
+        self.endpoint.wait_idle().await;
+        self.task.abort();
+        let _ = self.task.await;
+        drop(self.endpoint);
+        addr
     }
 
     /// The debug view, as raw JSON text.
     async fn debug_json(&self) -> String {
-        reqwest::get(format!("{}/debug.json", self.url))
+        reqwest::get(format!("{}/debug.json", self.debug_url))
             .await
             .unwrap()
             .text()
@@ -275,8 +316,8 @@ async fn unsent_messages_fail_and_can_be_retried() {
     .await;
 
     // Point Alice at a server that isn't there.
-    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("sotto://{}", dead.local_addr().unwrap());
     drop(dead);
     alice.core.set_server_url(dead_url).await.unwrap();
     let m = alice
@@ -333,11 +374,59 @@ async fn start_dm_checks_who_you_mean() {
         "{none:?}"
     );
 
-    // Settings live in the encrypted local database; plain http only to this machine.
+    // Settings live in the encrypted local database. Addresses are sotto:// (QUIC).
     assert_eq!(alice.core.settings().await.unwrap().server_url, server.url);
     assert!(matches!(
         alice.core.set_server_url("http://example.org".into()).await,
         Err(CoreError::InvalidInput { .. })
     ));
     server.task.abort();
+}
+
+/// A valid account ID that no server has heard of.
+async fn stranger() -> AccountId {
+    let other = tempfile::tempdir().unwrap();
+    let mut cfg = CoreConfig::new(other.path(), "x");
+    cfg.kdf_cost = CHEAP;
+    Core::new(cfg)
+        .create_identity(DeviceProtection::Passphrase(pass()))
+        .await
+        .unwrap()
+        .account
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_with_a_different_key_is_refused() {
+    let server = Server::start().await;
+    let alice = person(&server).await;
+    let someone = stranger().await;
+
+    // Same address, new key: an impostor, as far as Alice can tell.
+    let addr = server.stop().await;
+    let impostor = Server::start_on(addr, Identity::generate().unwrap()).await;
+    let err = alice.core.start_dm(someone.clone()).await.unwrap_err();
+    assert!(
+        matches!(&err, CoreError::Network { message } if message.contains("key has changed") && message.contains(&impostor.pin)),
+        "{err:?}"
+    );
+    // The first key was saved, so a restart doesn't forget it.
+    alice.core.lock().await.unwrap();
+    alice.core.unlock(pass()).await.unwrap();
+    assert!(matches!(
+        alice.core.start_dm(someone.clone()).await,
+        Err(CoreError::Network { .. })
+    ));
+
+    // Pinning the new key in the address is how a person accepts it.
+    alice
+        .core
+        .set_server_url(format!("{}#{}", impostor.url, impostor.pin))
+        .await
+        .unwrap();
+    let r = alice.core.start_dm(someone).await;
+    assert!(
+        matches!(r, Err(CoreError::InvalidState { .. })),
+        "reached the server, which has no devices for that account: {r:?}"
+    );
+    impostor.task.abort();
 }

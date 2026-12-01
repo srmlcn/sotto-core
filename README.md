@@ -41,8 +41,12 @@ which UIs show as an alert, so every gap stays visible.
   server's debug view and stored payloads contain no plaintext and no sender, and that
   the local database on disk is encrypted.
 - Until usernames arrive with key transparency, people swap account IDs.
-- The default server is `http://127.0.0.1:8787` (run `sotto-server` locally). Plain
-  http is refused for anything but this machine.
+- Transport is QUIC (TLS 1.3, always encrypted). The default server is
+  `sotto://127.0.0.1:8787` (run `sotto-server` locally). The client trusts a server by
+  its key: Sotto's hosted server only by its two shipped pins (live and offline
+  backup, `PRODUCTION_PINS`), any other server by a pin in its address
+  (`sotto://host:port#pin`) or a public CA certificate, and a server on this machine
+  on first use, pinned from then on. Anything else is refused.
 
 ### Identity, in short
 

@@ -270,9 +270,12 @@ impl Messenger {
             contents.certificate.clone(),
             std::mem::take(&mut data.mls),
         );
+        // An address saved by an older build (http://...) falls back to the default.
         let server = check_server_url(&data.settings.server_url)
             .unwrap_or_else(|_| Settings::default().server_url);
-        let delivery = Delivery::new(
+        data.settings.server_url = server.clone();
+        let delivery = new_delivery(
+            &data,
             &server,
             contents.device_key.clone(),
             contents.certificate.clone(),
@@ -342,7 +345,8 @@ impl Messenger {
         st.data.settings = settings.clone();
         st.persist()?;
         if changed {
-            let d = Delivery::new(
+            let d = new_delivery(
+                &st.data,
                 &settings.server_url,
                 st.mls.device_key().clone(),
                 st.mls.certificate().clone(),
@@ -566,6 +570,16 @@ impl Messenger {
     }
 }
 
+fn new_delivery(
+    data: &LocalData,
+    server: &str,
+    device_key: sotto_identity::DeviceKey,
+    certificate: sotto_identity::DeviceCertificate,
+) -> Result<Delivery> {
+    let base = crate::net::ServerAddress::parse(server)?.base();
+    Delivery::new(server, data.server_pin(&base), device_key, certificate)
+}
+
 fn set_message(data: &mut LocalData, message: &Message) {
     if let Some(m) = data.messages.iter_mut().find(|m| m.id == message.id) {
         *m = message.clone();
@@ -642,6 +656,21 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// Saves a server key trusted on first connection, so a different key from the same
+    /// address is refused from now on.
+    async fn remember_pin(&self, delivery: &Delivery) -> Result<()> {
+        let Some(pin) = delivery.learned_pin() else {
+            return Ok(());
+        };
+        let base = delivery.address_base();
+        let mut st = self.state.lock().await;
+        if st.data.server_pin(&base).is_none() {
+            st.data.server_pins.push((base, pin));
+            st.persist()?;
+        }
+        Ok(())
     }
 
     /// Local upkeep that doesn't depend on mail arriving: the 30-day delivery timeout.
@@ -854,6 +883,7 @@ async fn sync_loop(shared: Arc<Shared>) {
         let _ = shared.maintain().await;
         let result = async {
             delivery.connect().await?;
+            shared.remember_pin(&delivery).await?;
             shared.replenish().await?;
             // Anything left over from before (a crash, a lock, being offline).
             shared.flush().await?;

@@ -60,6 +60,20 @@ pub struct LocalData {
     /// MLS state that produced it, so nothing is lost to a crash or a dropped request.
     #[serde(default)]
     pub outbox: Vec<Outbound>,
+    /// Server keys trusted on first connection (servers on this machine only), by
+    /// address without pin. A different key from the same address is refused.
+    #[serde(default)]
+    pub server_pins: Vec<(String, String)>,
+}
+
+impl LocalData {
+    /// The key remembered for `address_base`, if any.
+    pub fn server_pin(&self, address_base: &str) -> Option<String> {
+        self.server_pins
+            .iter()
+            .find(|(a, _)| a == address_base)
+            .map(|(_, p)| p.clone())
+    }
 }
 
 /// One payload for the delivery server, and what it's for.

@@ -722,8 +722,8 @@ impl Core {
         self.messenger().await?.update_settings(settings).await
     }
 
-    /// Points this device at another delivery server, e.g. a self-hosted one. Plain
-    /// http is allowed only for a server on this machine.
+    /// Points this device at another delivery server, e.g. a self-hosted one:
+    /// `sotto://host:port`, optionally `#<key pin>`.
     pub async fn set_server_url(&self, url: String) -> Result<()> {
         let m = self.messenger().await?;
         let mut settings = m.settings().await;

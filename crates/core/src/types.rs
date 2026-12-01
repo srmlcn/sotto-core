@@ -339,7 +339,8 @@ pub struct StreamInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
-    /// Delivery server URL. Self-hosters point this at their own server.
+    /// Delivery server address, `sotto://host:port`, optionally with `#<key pin>`.
+    /// Self-hosters point this at their own server.
     pub server_url: String,
     /// Off by default: when on, the sender's device fetches previews itself.
     pub link_previews: bool,
@@ -351,7 +352,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             // No hosted server yet: milestone 3 runs one locally (`sotto-server`).
-            server_url: "http://127.0.0.1:8787".to_owned(),
+            server_url: "sotto://127.0.0.1:8787".to_owned(),
             link_previews: false,
             always_relay_calls: false,
         }
