@@ -440,8 +440,10 @@ impl Delivery {
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(net_err)?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
         let mut transport = quinn::TransportConfig::default();
-        transport.keep_alive_interval(Some(Duration::from_secs(15)));
-        transport.max_idle_timeout(Some(Duration::from_secs(60).try_into().expect("fits")));
+        // Pings keep a quiet connection open; a server that stops answering them
+        // (crashed, network gone) is noticed within the idle timeout.
+        transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        transport.max_idle_timeout(Some(Duration::from_secs(20).try_into().expect("fits")));
         client_config.transport_config(Arc::new(transport));
         Ok(Self {
             address,
@@ -551,9 +553,28 @@ impl Delivery {
             serde_json::from_slice::<wire::Response>(&answer)
                 .map_err(|_| CoreError::network("the server sent a malformed answer"))
         };
-        match tokio::time::timeout(timeout, exchange).await {
+        let result = match tokio::time::timeout(timeout, exchange).await {
             Ok(r) => r,
             Err(_) => Err(CoreError::network("the server took too long to answer")),
+        };
+        if let Err(CoreError::Network { message }) = &result {
+            if !message.contains("malformed") {
+                // The connection may be dead without knowing it yet (the server went
+                // away without closing it). Start fresh next time.
+                self.forget(&conn).await;
+            }
+        }
+        result
+    }
+
+    async fn forget(&self, conn: &quinn::Connection) {
+        let mut slot = self.conn.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|(_, c)| c.stable_id() == conn.stable_id())
+        {
+            conn.close(0u32.into(), b"giving up");
+            *slot = None;
         }
     }
 
