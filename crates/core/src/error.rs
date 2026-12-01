@@ -32,6 +32,9 @@ pub enum CoreError {
     /// Reading or writing local data failed, or the identity file is damaged.
     #[error("storage error: {message}")]
     Storage { message: String },
+    /// The delivery server couldn't be reached or refused the request.
+    #[error("network error: {message}")]
+    Network { message: String },
 }
 
 fn milestone_label(m: Option<u8>) -> String {
@@ -63,6 +66,12 @@ impl CoreError {
 
     pub fn storage(message: impl Into<String>) -> Self {
         Self::Storage {
+            message: message.into(),
+        }
+    }
+
+    pub fn network(message: impl Into<String>) -> Self {
+        Self::Network {
             message: message.into(),
         }
     }

@@ -94,6 +94,33 @@ impl LocalKey {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Encrypts local data (the message database) with XChaCha20-Poly1305 under this
+    /// key: a random 24-byte nonce followed by the ciphertext. `aad` binds the bytes
+    /// to their purpose so one file can't be swapped in for another.
+    pub fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        let s = seal(&self.0, aad, plaintext)?;
+        let mut out = s.nonce;
+        out.extend_from_slice(&s.ciphertext);
+        Ok(out)
+    }
+
+    /// Reverses [`LocalKey::encrypt`]. `None` if the bytes were changed, belong to
+    /// another key or were encrypted for another purpose.
+    pub fn decrypt(&self, aad: &[u8], data: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        if data.len() < 24 {
+            return None;
+        }
+        let (nonce, ciphertext) = data.split_at(24);
+        open_sealed(
+            &self.0,
+            aad,
+            &Sealed {
+                nonce: nonce.to_vec(),
+                ciphertext: ciphertext.to_vec(),
+            },
+        )
+    }
 }
 
 impl std::fmt::Debug for LocalKey {
@@ -209,12 +236,13 @@ fn aad(h: &Header) -> Vec<u8> {
     serde_json::to_vec(h).expect("header serializes")
 }
 
-/// Encrypts `contents` under `passphrase` and returns the file bytes.
+/// Encrypts `contents` under `passphrase` and returns the file bytes, plus the new
+/// local key so the caller can open the local database without deriving it again.
 pub fn seal_with_passphrase(
     contents: &VaultContents,
     passphrase: &Passphrase,
     cost: KdfCost,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, LocalKey)> {
     cost.check()?;
     let mut salt = vec![0u8; 16];
     crate::random(&mut salt)?;
@@ -250,7 +278,10 @@ pub fn seal_with_passphrase(
         wrapped_key,
         contents: sealed,
     };
-    Ok(serde_json::to_vec_pretty(&file).expect("vault serializes"))
+    Ok((
+        serde_json::to_vec_pretty(&file).expect("vault serializes"),
+        local,
+    ))
 }
 
 /// Decrypts vault bytes with `passphrase`.
@@ -404,7 +435,7 @@ mod tests {
     fn round_trip() {
         let c = contents();
         let pass = Passphrase::new("correct horse battery staple");
-        let bytes = seal_with_passphrase(&c, &pass, CHEAP).unwrap();
+        let (bytes, _) = seal_with_passphrase(&c, &pass, CHEAP).unwrap();
         let (back, _) = open_with_passphrase(&bytes, &pass).unwrap();
         assert_eq!(back.account_key, c.account_key);
         assert_eq!(back.device_key.public(), c.device_key.public());
@@ -414,7 +445,7 @@ mod tests {
 
     #[test]
     fn wrong_passphrase_is_reported_as_such() {
-        let bytes = seal_with_passphrase(&contents(), &"right one!".into(), CHEAP).unwrap();
+        let (bytes, _) = seal_with_passphrase(&contents(), &"right one!".into(), CHEAP).unwrap();
         assert_eq!(
             open_with_passphrase(&bytes, &"wrong one!".into()).unwrap_err(),
             Error::WrongPassphrase
@@ -424,7 +455,7 @@ mod tests {
     #[test]
     fn file_holds_no_plaintext_secrets() {
         let c = contents();
-        let bytes = seal_with_passphrase(&c, &"a passphrase".into(), CHEAP).unwrap();
+        let (bytes, _) = seal_with_passphrase(&c, &"a passphrase".into(), CHEAP).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains(&c.account_key.account_id()));
         assert!(!text.contains("Test laptop"));
@@ -434,7 +465,7 @@ mod tests {
     #[test]
     fn weakening_the_kdf_breaks_the_vault() {
         let pass: Passphrase = "a passphrase".into();
-        let bytes = seal_with_passphrase(&contents(), &pass, KdfCost::default()).unwrap();
+        let (bytes, _) = seal_with_passphrase(&contents(), &pass, KdfCost::default()).unwrap();
         let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         v["header"]["kdf"]["iterations"] = 1.into();
         v["header"]["kdf"]["memoryKib"] = (8 * 1024).into();
@@ -449,7 +480,7 @@ mod tests {
             open_with_passphrase(b"not json", &pass),
             Err(Error::CorruptVault(_))
         ));
-        let bytes = seal_with_passphrase(&contents(), &pass, CHEAP).unwrap();
+        let (bytes, _) = seal_with_passphrase(&contents(), &pass, CHEAP).unwrap();
         let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         v["header"]["version"] = 99.into();
         assert!(matches!(
@@ -500,5 +531,24 @@ mod tests {
         let mode = std::fs::metadata(&p).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read(&planted).unwrap(), b"planted");
+    }
+
+    #[test]
+    fn local_key_from_sealing_opens_local_data() {
+        let pass: Passphrase = "a passphrase".into();
+        let (bytes, local) = seal_with_passphrase(&contents(), &pass, CHEAP).unwrap();
+        let (_, reopened) = open_with_passphrase(&bytes, &pass).unwrap();
+        assert_eq!(local.as_bytes(), reopened.as_bytes());
+
+        let blob = local.encrypt(b"purpose", b"secret").unwrap();
+        assert_eq!(
+            reopened.decrypt(b"purpose", &blob).unwrap().as_slice(),
+            b"secret"
+        );
+        assert!(reopened.decrypt(b"other purpose", &blob).is_none());
+        let mut tampered = blob.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(reopened.decrypt(b"purpose", &tampered).is_none());
+        assert!(reopened.decrypt(b"purpose", &blob[..10]).is_none());
     }
 }

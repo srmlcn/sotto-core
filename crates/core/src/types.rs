@@ -201,14 +201,33 @@ pub enum MessageBody {
     },
 }
 
+/// Where a message this device sent stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryStatus {
+    /// Accepted by the server, waiting for the other side's device to fetch it.
+    Sent,
+    /// The recipient's device decrypted it and sent back an encrypted receipt.
+    Delivered,
+    /// Couldn't reach the server, or no receipt came back within 30 days (when the
+    /// server deletes undelivered messages). [`Core::retry_message`] sends it again.
+    ///
+    /// [`Core::retry_message`]: crate::Core::retry_message
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: MessageId,
     pub conversation: ConversationId,
+    /// `None` for system messages.
     pub sender: Option<AccountId>,
     pub sent_at_ms: u64,
     pub body: MessageBody,
+    /// Set on messages this account sent; `None` on received and system messages.
+    #[serde(default)]
+    pub delivery: Option<DeliveryStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,7 +350,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            server_url: "https://chat.sotto.invalid".to_owned(),
+            // No hosted server yet: milestone 3 runs one locally (`sotto-server`).
+            server_url: "http://127.0.0.1:8787".to_owned(),
             link_previews: false,
             always_relay_calls: false,
         }
@@ -346,6 +366,16 @@ impl Default for Settings {
 pub enum CoreEvent {
     MessageReceived {
         message: Message,
+    },
+    /// A message's delivery status changed (receipt arrived, send failed, retried).
+    MessageUpdated {
+        message: Message,
+    },
+    /// The connection to the delivery server came up or dropped. `detail` says why it
+    /// dropped, in words a UI can show.
+    ConnectionChanged {
+        connected: bool,
+        detail: Option<String>,
     },
     ConversationChanged {
         id: ConversationId,

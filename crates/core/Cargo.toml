@@ -11,12 +11,25 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
+data-encoding = "2"
+# rustls with ring: pure Rust plus a C/asm crypto core that builds on every platform
+# without cmake or NASM. No system OpenSSL.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sotto-identity = { path = "../identity" }
+sotto-mls = { path = "../mls" }
 thiserror = "2"
-tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+zeroize = "1"
 
 [dev-dependencies]
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread"] }
+# The end-to-end test (tests/dm.rs) runs the real delivery service in-process. Test
+# only: nothing server-side ships in the client.
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+sotto-delivery = { git = "https://github.com/srmlcn/sotto-server", rev = "ca16af410e15c3601b8bc08b68703b519b7521c0" }

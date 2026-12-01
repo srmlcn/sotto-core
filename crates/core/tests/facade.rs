@@ -63,11 +63,6 @@ async fn every_stub_call_reports_its_feature() {
     expect_stub(c.safety_number(acct()).await, F::KeyTransparency, s);
     expect_stub(c.mark_verified(acct()).await, F::KeyTransparency, s);
 
-    expect_stub(c.conversations().await, F::DirectMessages, s);
-    expect_stub(c.start_dm(acct()).await, F::DirectMessages, s);
-    expect_stub(c.messages(conv(), None, 50).await, F::DirectMessages, s);
-    expect_stub(c.send_text(conv(), "hi".into()).await, F::DirectMessages, s);
-
     expect_stub(
         c.react(MessageId::new("m"), "+1".into()).await,
         F::MessageExtras,
@@ -157,17 +152,6 @@ async fn every_stub_call_reports_its_feature() {
     );
     expect_stub(c.stop_stream(StreamId::new("s")).await, F::Streaming, s);
 
-    expect_stub(c.settings().await, F::LocalStorage, s);
-    expect_stub(
-        c.update_settings(Settings::default()).await,
-        F::LocalStorage,
-        s,
-    );
-    expect_stub(
-        c.set_server_url("https://x".into()).await,
-        F::SelfHosting,
-        s,
-    );
     expect_stub(
         c.export_history_backup("/tmp/b".into()).await,
         F::HistoryBackup,
@@ -206,7 +190,7 @@ fn registry_is_consistent() {
     }
     assert_eq!(core().features().len(), Feature::ALL.len());
 
-    // Milestones 1 and 2 deliver exactly these.
+    // Milestones 1 to 3 deliver exactly these.
     let working: Vec<_> = Feature::ALL
         .iter()
         .filter(|f| f.info().status >= FeatureStatus::Working)
@@ -216,7 +200,10 @@ fn registry_is_consistent() {
         vec![
             &Feature::ProjectStatus,
             &Feature::RecoveryPhrase,
-            &Feature::AnonymousAccount
+            &Feature::AnonymousAccount,
+            &Feature::LocalStorage,
+            &Feature::DirectMessages,
+            &Feature::SelfHosting,
         ]
     );
 
