@@ -26,11 +26,10 @@ async fn two_devices_message_and_the_server_sees_only_ciphertext() {
     // Alice sends Bob a friend request by account ID; once he accepts, the DM opens.
     let conv = befriend(&alice, &bob).await;
     assert_eq!(conv.kind, ConversationKind::Direct);
-    eventually("Bob sees the conversation", || async {
-        !bob.core.conversations().await.unwrap().is_empty()
-    })
-    .await;
-    let bob_conv = bob.core.conversations().await.unwrap().remove(0);
+    // A friend's DM stays out of the list until someone writes in it.
+    assert!(alice.core.conversations().await.unwrap().is_empty());
+    assert!(bob.core.conversations().await.unwrap().is_empty());
+    let bob_conv = bob.core.start_dm(alice.account.clone()).await.unwrap();
     assert_eq!(
         bob_conv.id,
         ConversationId::new(format!("dm:{}", alice.account))
@@ -142,10 +141,6 @@ async fn unsent_messages_fail_and_can_be_retried() {
     let alice = person(&server, "alice").await;
     let bob = person(&server, "bob").await;
     let conv = befriend(&alice, &bob).await;
-    eventually("Bob joins", || async {
-        !bob.core.conversations().await.unwrap().is_empty()
-    })
-    .await;
 
     // Point Alice at a server that isn't there.
     let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -171,8 +166,10 @@ async fn unsent_messages_fail_and_can_be_retried() {
         texts(&alice.core, &conv.id).await[0].2 == Some(DeliveryStatus::Delivered)
     })
     .await;
+    // Now someone has written, the DM is listed on both sides.
     let bob_conv = bob.core.conversations().await.unwrap().remove(0);
     assert_eq!(texts(&bob.core, &bob_conv.id).await.len(), 1);
+    assert_eq!(alice.core.conversations().await.unwrap()[0].id, conv.id);
     server.task.abort();
 }
 

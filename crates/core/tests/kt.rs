@@ -89,11 +89,9 @@ async fn people_find_each_other_by_username() {
     assert_eq!(conv.title, "bob");
     eventually("Bob sees Alice's DM, titled by her username", || async {
         bob.core
-            .conversations()
+            .start_dm(alice.account.clone())
             .await
-            .unwrap()
-            .first()
-            .is_some_and(|c| c.title == "alice")
+            .is_ok_and(|c| c.title == "alice")
     })
     .await;
 
@@ -112,7 +110,15 @@ async fn people_find_each_other_by_username() {
     for c in alice.core.trust_checks().await.unwrap() {
         assert_eq!(c.result, CheckResult::Pass, "{c:?}");
     }
-    assert_eq!(alice.core.conversations().await.unwrap()[0].title, "robert");
+    assert_eq!(
+        alice
+            .core
+            .start_dm(bob.account.clone())
+            .await
+            .unwrap()
+            .title,
+        "robert"
+    );
     assert!(system_notes(&alice.core, &conv.id)
         .await
         .contains(&"@bob is now @robert.".to_owned()));

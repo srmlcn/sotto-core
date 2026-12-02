@@ -196,11 +196,18 @@ fn summary(c: &StoredConversation, st: &State) -> ConversationSummary {
     }
 }
 
-/// Whether a conversation shows in the list: a DM once you're friends, a group until
-/// you leave it.
-fn visible(c: &StoredConversation, data: &LocalData) -> bool {
+/// Whether a conversation shows in the list: a DM once you're friends and someone has
+/// written in it (Spencer, 2026-12-02: no empty DMs for every friend), a group until
+/// you leave it. `written` holds the conversations with at least one real message.
+fn visible(
+    c: &StoredConversation,
+    data: &LocalData,
+    written: &std::collections::HashSet<&ConversationId>,
+) -> bool {
     match c.kind {
-        ConversationKind::Direct => data.friend_state(&c.peer) == FriendState::Friends,
+        ConversationKind::Direct => {
+            data.friend_state(&c.peer) == FriendState::Friends && written.contains(&c.id)
+        }
         ConversationKind::Group => !c.leaving,
     }
 }
@@ -612,11 +619,18 @@ impl Messenger {
 
     pub async fn conversations(&self) -> Vec<ConversationSummary> {
         let st = self.shared.state.lock().await;
+        let written: std::collections::HashSet<&ConversationId> = st
+            .data
+            .messages
+            .iter()
+            .filter(|m| m.sender.is_some())
+            .map(|m| &m.conversation)
+            .collect();
         let mut list: Vec<_> = st
             .data
             .conversations
             .iter()
-            .filter(|c| visible(c, &st.data))
+            .filter(|c| visible(c, &st.data, &written))
             .map(|c| summary(c, &st))
             .collect();
         list.sort_by(|a, b| {
