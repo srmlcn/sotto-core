@@ -103,7 +103,7 @@ impl Unlocked {
     fn profile(&self) -> Profile {
         Profile {
             account: AccountId::new(self.contents.account_key.account_id()),
-            username: None,
+            username: self.messenger.username(),
             safety_number: self.safety_number.clone(),
         }
     }
@@ -179,9 +179,11 @@ impl Core {
         all_features()
     }
 
-    /// Automated trust checks (for example "a swapped key triggers a warning").
+    /// Automated trust checks, run now against the server: the key log only grows, it
+    /// replays to its signed roots under the rules, this account is as you set it, and
+    /// contacts' keys are in the log. A check that couldn't run (offline) is `NotRun`.
     pub async fn trust_checks(&self) -> Result<Vec<TrustCheck>> {
-        stub(Feature::KeyTransparency, "trust_checks")
+        Ok(self.messenger().await?.trust_checks().await)
     }
 
     // ---- Identity (milestone 2) ----------------------------------------------------
@@ -333,10 +335,15 @@ impl Core {
         self.unlocked(|u| u.profile()).await
     }
 
-    /// Usernames are registered in the key transparency log, so they arrive with it.
+    /// Claims a username in the key transparency log (or renames: the old name stays
+    /// reserved for this account for 30 days). Usernames are required, so `None` is
+    /// refused. Needs the server.
     pub async fn set_username(&self, username: Option<String>) -> Result<Profile> {
-        let _ = username;
-        stub(Feature::KeyTransparency, "set_username")
+        let Some(username) = username.filter(|u| !u.trim().is_empty()) else {
+            return Err(CoreError::invalid_input("everyone needs a username"));
+        };
+        self.messenger().await?.set_username(&username).await?;
+        self.profile().await
     }
 
     // ---- Identity helpers ----------------------------------------------------------
@@ -452,26 +459,41 @@ impl Core {
 
     // ---- Contacts and key transparency (milestone 4) --------------------------------
 
+    /// The people this device has DMs with, as the key log last showed them.
     pub async fn contacts(&self) -> Result<Vec<Contact>> {
-        stub(Feature::KeyTransparency, "contacts")
+        Ok(self.messenger().await?.contacts().await)
     }
 
-    /// Looks a username up in the transparency log and checks the inclusion proof.
+    /// Looks a username up (exact match; `@` and case don't matter) in the key
+    /// transparency log and checks the proof. Fails with [`CoreError::Trust`] if the
+    /// answer contradicts the log or a contact this device already knows by that name.
     pub async fn lookup_username(&self, username: String) -> Result<Contact> {
         if username.trim().is_empty() {
             return Err(CoreError::invalid_input("username is empty"));
         }
-        stub(Feature::KeyTransparency, "lookup_username")
+        self.messenger().await?.lookup_username(&username).await
     }
 
+    /// The number two people compare in person to confirm they have each other's real
+    /// keys: both accounts' safety numbers, in the same order on both sides.
     pub async fn safety_number(&self, contact: AccountId) -> Result<String> {
-        let _ = contact;
-        stub(Feature::KeyTransparency, "safety_number")
+        let theirs = sotto_identity::RootPublicKey::from_account_id(contact.as_str())
+            .ok_or_else(|| CoreError::invalid_input("that isn't an account ID"))?;
+        self.unlocked(|u| {
+            let mine = &u.contents.account_key;
+            let (a, b) = if mine.account_id() <= theirs.account_id() {
+                (mine.safety_number(), theirs.safety_number())
+            } else {
+                (theirs.safety_number(), mine.safety_number())
+            };
+            format!("{a} {b}")
+        })
+        .await
     }
 
+    /// Records that you compared safety numbers with this contact in person.
     pub async fn mark_verified(&self, contact: AccountId) -> Result<()> {
-        let _ = contact;
-        stub(Feature::KeyTransparency, "mark_verified")
+        self.messenger().await?.mark_verified(&contact).await
     }
 
     // ---- Direct messages (milestone 3) ------------------------------------------------
@@ -481,11 +503,17 @@ impl Core {
         Ok(self.messenger().await?.conversations().await)
     }
 
-    /// Opens a DM with an account ID (or returns the existing one). Until usernames
-    /// arrive with key transparency, people swap account IDs (Settings → My account).
-    /// Fails if that account has no device on this server yet.
+    /// Opens a DM with an account (or returns the existing one), found by
+    /// [`Core::lookup_username`] or pasted as an account ID. Only devices the key log
+    /// lists for that account are added. Needs a username of your own first.
     pub async fn start_dm(&self, contact: AccountId) -> Result<ConversationSummary> {
-        self.messenger().await?.start_dm(contact.as_str()).await
+        let m = self.messenger().await?;
+        if m.username().is_none() {
+            return Err(CoreError::invalid_state(
+                "pick a username first (Settings → My account)",
+            ));
+        }
+        m.start_dm(contact.as_str()).await
     }
 
     /// Up to `limit` messages before `before` (or the newest), oldest first. Marks the

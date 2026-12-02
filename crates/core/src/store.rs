@@ -64,6 +64,61 @@ pub struct LocalData {
     /// address without pin. A different key from the same address is refused.
     #[serde(default)]
     pub server_pins: Vec<(String, String)>,
+    /// The last key log head this device verified, per server.
+    #[serde(default)]
+    pub key_logs: Vec<KeyLogView>,
+    /// People this device has DMs with, as the key log last showed them.
+    #[serde(default)]
+    pub contacts: Vec<StoredContact>,
+    /// This account as the key log last showed it.
+    #[serde(default)]
+    pub me: MyAccount,
+    /// Trust warnings shown so far, oldest first (capped), so one isn't repeated.
+    #[serde(default)]
+    pub trust_warnings: Vec<TrustNote>,
+}
+
+/// What this device knows about one server's key log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyLogView {
+    /// Server address without pin.
+    pub server: String,
+    /// The last head this device checked. `None` when the server was caught before
+    /// any of its heads checked out.
+    #[serde(default)]
+    pub trusted: Option<sotto_kt::Trusted>,
+    /// Set once the server is caught misbehaving; lookups are refused from then on.
+    #[serde(default)]
+    pub broken: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredContact {
+    pub account: AccountId,
+    pub username: Option<String>,
+    /// Log hashes (base64) of the device certificates the log showed for them.
+    pub devices: Vec<String>,
+    pub verified: bool,
+    /// Whether the last key log check of this contact passed.
+    pub kt_ok: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyAccount {
+    pub username: Option<String>,
+    /// Log hashes (base64) of this account's devices already seen, so a new one stands
+    /// out. Empty until the first check.
+    pub known_devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustNote {
+    pub at_ms: u64,
+    pub text: String,
 }
 
 impl LocalData {
@@ -73,6 +128,14 @@ impl LocalData {
             .iter()
             .find(|(a, _)| a == address_base)
             .map(|(_, p)| p.clone())
+    }
+
+    pub fn key_log(&self, server: &str) -> Option<&KeyLogView> {
+        self.key_logs.iter().find(|k| k.server == server)
+    }
+
+    pub fn contact(&self, account: &AccountId) -> Option<&StoredContact> {
+        self.contacts.iter().find(|c| &c.account == account)
     }
 }
 

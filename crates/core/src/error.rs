@@ -32,6 +32,10 @@ pub enum CoreError {
     /// Reading or writing local data failed, or the identity file is damaged.
     #[error("storage error: {message}")]
     Storage { message: String },
+    /// Key transparency caught the server in a lie, or something about a contact's
+    /// keys doesn't check out. UIs show it as a warning, never as a plain failure.
+    #[error("{message}")]
+    Trust { message: String },
     /// The delivery server couldn't be reached or refused the request.
     #[error("network error: {message}")]
     Network { message: String },
@@ -66,6 +70,12 @@ impl CoreError {
 
     pub fn storage(message: impl Into<String>) -> Self {
         Self::Storage {
+            message: message.into(),
+        }
+    }
+
+    pub fn trust(message: impl Into<String>) -> Self {
+        Self::Trust {
             message: message.into(),
         }
     }
