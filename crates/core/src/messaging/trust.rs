@@ -702,6 +702,27 @@ impl Shared {
                 Err(e) => Err(e),
             }
         }
+        const SKIPPED: &str = "Skipped: the check above caught this server misbehaving, so nothing else it says can be trusted.";
+        let skipped = |name: &str, claim: &str| TrustCheck {
+            name: name.into(),
+            claim: claim.into(),
+            result: CheckResult::NotRun,
+            detail: Some(SKIPPED.into()),
+        };
+        let rest = [
+            (
+                "Key log follows its rules",
+                "Replaying every entry gives the signed roots, and no entry breaks the rules (like giving away a username someone holds).",
+            ),
+            (
+                "Your account is as you set it",
+                "No device you didn't add, and your username points to you.",
+            ),
+            (
+                "Contacts' keys are in the log",
+                "Every device you message is in the key log, and each contact's username points to them.",
+            ),
+        ];
         let mut out = Vec::new();
 
         let (n, c) = (
@@ -723,14 +744,15 @@ impl Shared {
                     t.head.tree_size
                 ))),
             ),
-            Err(e @ CoreError::Trust { .. }) => check(n, c, Err(e.to_string())),
+            Err(e @ CoreError::Trust { .. }) => {
+                out.push(check(n, c, Err(e.to_string())));
+                out.extend(rest.iter().map(|(n, c)| skipped(n, c)));
+                return out;
+            }
             Err(e) => not_run(n, c, &e),
         });
 
-        let (n, c) = (
-            "Key log follows its rules",
-            "Replaying every entry gives the signed roots, and no entry breaks the rules (like giving away a username someone holds).",
-        );
+        let (n, c) = rest[0];
         out.push(match self.audit().await {
             Ok(Ok(size)) => check(n, c, Ok(Some(format!("replayed all {size} entries")))),
             Ok(Err(why)) => check(n, c, Err(why)),
@@ -738,19 +760,13 @@ impl Shared {
             Err(e) => not_run(n, c, &e),
         });
 
-        let (n, c) = (
-            "Your account is as you set it",
-            "No device you didn't add, and your username points to you.",
-        );
+        let (n, c) = rest[1];
         out.push(match outcome(self.watch_self().await) {
             Ok(r) => check(n, c, r),
             Err(e) => not_run(n, c, &e),
         });
 
-        let (n, c) = (
-            "Contacts' keys are in the log",
-            "Every device you message is in the key log, and each contact's username points to them.",
-        );
+        let (n, c) = rest[2];
         let contacts: Vec<AccountId> = {
             let st = self.state.lock().await;
             st.data
@@ -776,7 +792,10 @@ impl Shared {
             (None, true) => check(
                 n,
                 c,
-                Ok(Some(format!("{} contacts checked", contacts.len()))),
+                Ok(Some(match contacts.len() {
+                    1 => "1 contact checked".to_owned(),
+                    n => format!("{n} contacts checked"),
+                })),
             ),
             (None, false) => check(n, c, Err(problems.join(" "))),
         });

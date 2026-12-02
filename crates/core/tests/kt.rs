@@ -335,6 +335,14 @@ async fn a_rewritten_log_is_caught() {
     let grows = check(&alice.core, "Key log only grows").await;
     assert_eq!(grows.result, CheckResult::Fail);
     assert!(grows.detail.unwrap().contains("history was rewritten"));
+    // The other checks don't repeat it: they are skipped, since the server can't be
+    // believed about anything else.
+    let all = alice.core.trust_checks().await.unwrap();
+    assert_eq!(all[0].result, CheckResult::Fail);
+    assert!(
+        all[1..].iter().all(|c| c.result == CheckResult::NotRun),
+        "{all:?}"
+    );
     let mut warned = Vec::new();
     drain_warnings(&mut events, &mut warned);
     assert!(
