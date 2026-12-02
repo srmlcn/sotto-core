@@ -96,6 +96,18 @@ impl DevicePublicKey {
         }
     }
 
+    /// Checks a DER-encoded ECDSA P-256 / SHA-256 signature by this key over `message`.
+    pub fn verify(&self, message: &[u8], der_signature: &[u8]) -> bool {
+        use p256::ecdsa::signature::Verifier;
+        let (Ok(key), Ok(sig)) = (
+            VerifyingKey::from_sec1_bytes(&self.0),
+            p256::ecdsa::Signature::from_der(der_signature),
+        ) else {
+            return false;
+        };
+        key.verify(message, &sig).is_ok()
+    }
+
     /// Device ID: base32 of the first 10 bytes of SHA-256 of the key (16 characters).
     pub fn id(&self) -> String {
         crate::base32(&Sha256::digest(&self.0)[..10])

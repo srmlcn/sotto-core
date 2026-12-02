@@ -8,11 +8,46 @@ This repo holds the `sotto-core` facade: the single async API that every Sotto U
 through uniffi later). All cryptography lives in client crates behind it; the
 [server](https://github.com/srmlcn/sotto-server) never gets keys.
 
-## Status: milestone 3 (local DMs)
+## Status: milestone 4 (key transparency + usernames)
 
-Identity and direct messages are real. Everything else still exists with its final
+Identity, direct messages, key transparency and usernames are real. Everything else still exists with its final
 signature and returns `CoreError::NotImplemented { feature, featureName, operation, milestone }`,
 which UIs show as an alert, so every gap stays visible.
+
+### Key transparency and usernames, in short
+
+The server keeps a public, append-only log of every device certificate and username
+claim ([`sotto-kt-log`](https://github.com/srmlcn/sotto-server)), and after each
+change signs a tree head over the log's Merkle root and a map of every account's
+current username and devices. `crates/kt` (`sotto-kt`) checks everything the server
+says about it:
+
+- **Proofs on every lookup.** `lookup_username` and `start_dm` get answers with map
+  proofs against the signed head. `start_dm` only adds devices the log lists for that
+  account; a device the server offers that isn't in the log is left out, with a warning.
+- **The log only grows.** Every head must be signed by the log key first seen for that
+  server and come with a consistency proof from the last head this device verified. A
+  rolled-back or rewritten log, or a new log key, marks the server as caught: a
+  `CoreEvent::TrustWarning`, and lookups on it fail with `CoreError::Trust` from then
+  on. Existing conversations keep working (they're pinned to account keys).
+- **Gossip.** Every text carries the sender's latest head; the receiver checks it is
+  part of the log it sees, so the server can't show two people two logs.
+- **Watching.** The sync loop checks this account (a device you didn't add, your
+  username pointing elsewhere) and every contact (new devices and renames appear as
+  system messages in the DM; a username pointing elsewhere is a warning).
+- **Auditing.** `trust_checks()` reruns all of that on demand and replays the whole
+  log with the rules, as an independent auditor would.
+- **Usernames** (Spencer's rules, 2026-12-02): required before starting a DM; 3–32 of
+  `a-z 0-9 _ .`; unique, exact-match lookup only; some names reserved; claims are
+  signed by a logged device and can't be replayed; renames allowed, with the old name
+  held for its owner for 30 days. DMs stay pinned to the account key, so a rename
+  never redirects a conversation.
+- `crates/core/tests/kt.rs` is the milestone's exit test: a server that gives
+  `@bob` to another key, logs a device Bob didn't add, or rewrites its log is caught
+  with a visible warning, by the people it could fool.
+
+Not yet: privacy-preserving lookups (the server sees who looks up whom), and log
+storage beyond one append-only file.
 
 ### Direct messages, in short
 
@@ -24,8 +59,7 @@ which UIs show as an alert, so every gap stays visible.
   delivery server, and **checks every one against the account ID**: the certificate
   must verify under that account's root key and name the package's own signing key.
   The server can't hand out a substitute key for an account ID without that account's
-  root key. (Mapping usernames to account IDs is what key transparency protects, in
-  milestone 4.)
+  root key. Since milestone 4 they must also be in the key log (above).
 - Messages travel as MLS ciphertext to device mailboxes on
   [`sotto-server`](https://github.com/srmlcn/sotto-server). Queued entries carry no
   sender. The recipient's device sends back an encrypted receipt, so the sender sees
@@ -40,7 +74,6 @@ which UIs show as an alert, so every gap stays visible.
   service in-process, messages both ways, receipts, retry, and a check that the
   server's debug view and stored payloads contain no plaintext and no sender, and that
   the local database on disk is encrypted.
-- Until usernames arrive with key transparency, people swap account IDs.
 - Transport is QUIC (TLS 1.3, always encrypted). The default server is
   `sotto://127.0.0.1:8787` (run `sotto-server` locally). The client trusts a server by
   its key: Sotto's hosted server only by its two shipped pins (live and offline
@@ -89,10 +122,11 @@ crates/
   core/      # sotto-core: facade, feature registry, UI-facing types,
              #   messaging, delivery client (net.rs), encrypted local db (store.rs)
   identity/  # sotto-identity: recovery phrase, root and device keys, certificates, vault
+  kt/        # sotto-kt: checks key log heads, consistency, map proofs, gossip; audits
   mls/       # sotto-mls: OpenMLS with Sotto identities as credentials
 ```
 
-The remaining client crates from the spec (`kt-verify`, `community`, `files`, `media`,
+The remaining client crates from the spec (`community`, `files`, `media`,
 `ffi`) arrive with the milestones that need them.
 
 ## Rules

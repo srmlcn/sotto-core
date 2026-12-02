@@ -30,6 +30,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sotto_identity::{DeviceCertificate, DeviceKey};
+use sotto_kt::wire as kt;
 use tokio::sync::Mutex;
 
 use crate::error::{CoreError, Result};
@@ -71,6 +72,14 @@ const REFUSED: &str = "server refused: ";
 /// unreachable or failing).
 pub fn is_refusal(e: &CoreError) -> bool {
     matches!(e, CoreError::Network { message } if message.starts_with(REFUSED))
+}
+
+/// The server's reason, when it refused a request for good.
+pub fn refusal_reason(e: &CoreError) -> Option<&str> {
+    match e {
+        CoreError::Network { message } => message.strip_prefix(REFUSED),
+        _ => None,
+    }
 }
 
 mod wire {
@@ -760,6 +769,70 @@ impl Delivery {
                 })
             })
             .collect())
+    }
+
+    // ---- Key transparency ----------------------------------------------------------
+
+    /// The log's current head, with a consistency proof from `since`.
+    pub async fn kt_head(&self, since: u64) -> Result<kt::View> {
+        self.call::<(), _>(
+            "GET",
+            &format!("/v1/kt/head?since={since}"),
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn kt_lookup(&self, req: &kt::Lookup) -> Result<kt::LookupResult> {
+        self.call("POST", "/v1/kt/lookup", Some(req), REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub async fn kt_claim(&self, req: &kt::ClaimRequest) -> Result<kt::LookupResult> {
+        self.call("POST", "/v1/kt/username", Some(req), REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub async fn kt_consistency(&self, from: u64, to: u64) -> Result<Vec<[u8; 32]>> {
+        let c: kt::Consistency = self
+            .call::<(), _>(
+                "GET",
+                &format!("/v1/kt/consistency?from={from}&to={to}"),
+                None,
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        c.proof
+            .iter()
+            .map(|p| {
+                STANDARD
+                    .decode(p)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| CoreError::network("the server sent a malformed answer"))
+            })
+            .collect()
+    }
+
+    /// Raw log entries from `start`: the exact bytes the server hashed.
+    pub async fn kt_entries(&self, start: u64, count: u64) -> Result<Vec<Vec<u8>>> {
+        let e: kt::Entries = self
+            .call::<(), _>(
+                "GET",
+                &format!("/v1/kt/entries?start={start}&count={count}"),
+                None,
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        e.entries
+            .iter()
+            .map(|p| {
+                STANDARD
+                    .decode(p)
+                    .map_err(|_| CoreError::network("the server sent a malformed answer"))
+            })
+            .collect()
     }
 
     /// Tells the server these are handled, so it deletes them.

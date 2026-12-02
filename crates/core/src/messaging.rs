@@ -22,6 +22,10 @@ use sotto_mls::Received;
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
+mod trust;
+
+pub use trust::display_name;
+
 use crate::error::{CoreError, Result};
 use crate::net::{check_server_url, is_refusal, Delivery};
 use crate::store::{DirLock, LocalData, Outbound, OutboundKind, Store, StoredConversation};
@@ -50,6 +54,10 @@ pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 struct Envelope {
     v: u32,
     body: Body,
+    /// The sender's latest verified key log head, so the receiver can check both were
+    /// shown the same log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<sotto_kt::wire::SignedHead>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +79,16 @@ enum Body {
 
 impl Envelope {
     fn new(body: Body) -> Self {
-        Self { v: 1, body }
+        Self {
+            v: 1,
+            body,
+            head: None,
+        }
+    }
+
+    fn with_head(mut self, head: Option<sotto_kt::wire::SignedHead>) -> Self {
+        self.head = head;
+        self
     }
     fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("envelopes serialize")
@@ -88,7 +105,7 @@ pub fn dm_id(peer: &AccountId) -> ConversationId {
     ConversationId::new(format!("dm:{peer}"))
 }
 
-/// What a DM is called until usernames exist: the start of the other account's ID.
+/// What a DM with no known username is called: the start of the other account's ID.
 pub fn short_account(a: &AccountId) -> String {
     let s = a.as_str();
     if s.len() > 12 {
@@ -98,11 +115,14 @@ pub fn short_account(a: &AccountId) -> String {
     }
 }
 
-fn summary(c: &StoredConversation) -> ConversationSummary {
+fn summary(c: &StoredConversation, data: &LocalData) -> ConversationSummary {
     ConversationSummary {
         id: c.id.clone(),
         kind: ConversationKind::Direct,
-        title: short_account(&c.peer),
+        title: data
+            .contact(&c.peer)
+            .and_then(|s| s.username.clone())
+            .unwrap_or_else(|| short_account(&c.peer)),
         member_count: 2,
         unread: c.unread,
         last_activity_ms: c.last_activity_ms,
@@ -151,6 +171,8 @@ struct Shared {
     events: broadcast::Sender<CoreEvent>,
     /// One outbox flush at a time, so nothing is posted twice.
     flushing: Mutex<()>,
+    /// This account's username, readable without waiting on the state lock.
+    username: StdMutex<Option<String>>,
     /// Keeps other instances off this data folder. It lives as long as anything that
     /// can still write (the sync task included), unless [`Messenger::close`] takes it
     /// after closing the state.
@@ -305,6 +327,7 @@ impl Messenger {
             contents.device_key.clone(),
             contents.certificate.clone(),
         )?;
+        let username = data.me.username.clone();
         let state = State {
             data,
             mls,
@@ -319,6 +342,7 @@ impl Messenger {
                 delivery: StdMutex::new(Arc::new(delivery)),
                 events,
                 flushing: Mutex::new(()),
+                username: StdMutex::new(username),
                 dir_lock: StdMutex::new(Some(dir_lock)),
             }),
             sync: StdMutex::new(None),
@@ -392,7 +416,12 @@ impl Messenger {
 
     pub async fn conversations(&self) -> Vec<ConversationSummary> {
         let st = self.shared.state.lock().await;
-        let mut list: Vec<_> = st.data.conversations.iter().map(summary).collect();
+        let mut list: Vec<_> = st
+            .data
+            .conversations
+            .iter()
+            .map(|c| summary(c, &st.data))
+            .collect();
         list.sort_by(|a, b| {
             b.last_activity_ms
                 .unwrap_or(0)
@@ -419,10 +448,21 @@ impl Messenger {
                 ));
             }
             if let Some(c) = st.data.conversations.iter().find(|c| c.peer == peer) {
-                return Ok(summary(c));
+                return Ok(summary(c, &st.data));
             }
         }
-        // Not holding the state lock while waiting on the server.
+        // Not holding the state lock while waiting on the server. Only devices the key
+        // log lists for this account are messaged.
+        let Some(logged) = self.shared.kt_account(&key).await? else {
+            return Err(CoreError::invalid_state(
+                "that account isn't in this server's key log yet. They need to open Sotto, connected to the same server, first",
+            ));
+        };
+        let logged_hashes: Vec<String> = logged
+            .devices
+            .iter()
+            .map(|(_, h)| trust::hash_b64(h))
+            .collect();
         let packages = self.delivery().claim_key_packages(peer.as_str()).await?;
         let mut st = self.shared.state.lock().await;
         if st.closed {
@@ -430,12 +470,25 @@ impl Messenger {
         }
         // Opened meanwhile (by another call, or their Welcome arrived).
         if let Some(c) = st.data.conversations.iter().find(|c| c.peer == peer) {
-            return Ok(summary(c));
+            return Ok(summary(c, &st.data));
         }
-        let verified: Vec<_> = packages
-            .iter()
-            .filter_map(|kp| st.mls.verify_key_package(kp, &key).ok())
-            .collect();
+        let mut events = Vec::new();
+        let mut verified = Vec::new();
+        for kp in &packages {
+            let Ok(v) = st.mls.verify_key_package(kp, &key) else {
+                continue;
+            };
+            if logged_hashes.contains(&trust::hash_b64(&sotto_kt::cert_hash(&v.certificate))) {
+                verified.push(v);
+            } else {
+                let who = display_name(&peer, logged.username.as_deref());
+                st.warn(
+                    format!("The server offered a device for {who} that isn't in its key log. Sotto left it out of the conversation."),
+                    None,
+                    &mut events,
+                );
+            }
+        }
         if verified.is_empty() {
             return Err(CoreError::invalid_state(
                 "that account has no devices on this server yet. They need to open Sotto, connected to the same server, first",
@@ -455,16 +508,27 @@ impl Messenger {
         let now = crate::core::now_ms();
         let conv = StoredConversation {
             id: dm_id(&peer),
-            peer,
+            peer: peer.clone(),
             groups: vec![group],
             created_at_ms: now,
             last_activity_ms: Some(now),
             unread: 0,
         };
-        let s = summary(&conv);
+        st.data.contacts.retain(|c| c.account != peer);
+        st.data.contacts.push(crate::store::StoredContact {
+            account: peer.clone(),
+            username: logged.username.clone(),
+            devices: logged_hashes,
+            verified: false,
+            kt_ok: true,
+        });
+        let s = summary(&conv, &st.data);
         st.data.conversations.push(conv);
         st.persist()?;
         drop(st);
+        for e in events {
+            self.shared.emit(e);
+        }
         self.shared
             .emit(CoreEvent::ConversationChanged { id: s.id.clone() });
         // If this fails the Welcome stays queued and sync sends it later.
@@ -521,7 +585,8 @@ impl Messenger {
             id: id.clone(),
             sent_at_ms: now,
             text: text.clone(),
-        });
+        })
+        .with_head(Shared::gossip_head(&st));
         let (to, ct) = st.seal(&conv, &env)?;
         let message = Message {
             id: MessageId::new(id),
@@ -570,7 +635,8 @@ impl Messenger {
             id: id.to_string(),
             sent_at_ms: message.sent_at_ms,
             text: text.clone(),
-        });
+        })
+        .with_head(Shared::gossip_head(&st));
         let (to, ct) = st.seal(&conv, &env)?;
         // A retry restarts the 30-day clock from now.
         message.sent_at_ms = crate::core::now_ms();
@@ -589,6 +655,33 @@ impl Messenger {
         self.shared
             .emit(CoreEvent::MessageUpdated { message: m.clone() });
         Ok(m)
+    }
+
+    // ---- Key transparency --------------------------------------------------------------
+
+    /// This account's username, as last confirmed by the key log.
+    pub fn username(&self) -> Option<String> {
+        self.shared.username()
+    }
+
+    pub async fn set_username(&self, username: &str) -> Result<String> {
+        self.shared.set_username(username).await
+    }
+
+    pub async fn lookup_username(&self, username: &str) -> Result<Contact> {
+        self.shared.lookup_username(username).await
+    }
+
+    pub async fn contacts(&self) -> Vec<Contact> {
+        self.shared.contacts().await
+    }
+
+    pub async fn mark_verified(&self, account: &AccountId) -> Result<()> {
+        self.shared.mark_verified(account).await
+    }
+
+    pub async fn trust_checks(&self) -> Vec<TrustCheck> {
+        self.shared.trust_checks().await
     }
 
     /// Flushes the outbox (which marks the message failed if the server can't be
@@ -623,6 +716,17 @@ fn set_message(data: &mut LocalData, message: &Message) {
 }
 
 impl Shared {
+    fn username(&self) -> Option<String> {
+        self.username
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn set_username_cache(&self, name: Option<String>) {
+        *self.username.lock().unwrap_or_else(|p| p.into_inner()) = name;
+    }
+
     fn delivery(&self) -> Arc<Delivery> {
         self.delivery
             .lock()
@@ -761,6 +865,8 @@ impl Shared {
     async fn handle(&self, batch: Vec<crate::net::Incoming>) -> Result<()> {
         let mut events = Vec::new();
         let mut joined = false;
+        let mut gossip: Vec<(ConversationId, sotto_kt::wire::SignedHead)> = Vec::new();
+        let mut new_peers: Vec<AccountId> = Vec::new();
         let ids: Vec<String> = batch.iter().map(|i| i.id.clone()).collect();
         {
             let mut st = self.state.lock().await;
@@ -773,15 +879,23 @@ impl Shared {
                 match received {
                     Received::Joined { group, members } => {
                         joined = true;
-                        if let Some(e) = on_joined(&mut st, group, &members) {
+                        if let Some((e, peer)) = on_joined(&mut st, group, &members) {
                             events.push(e);
+                            new_peers.push(peer);
                         }
                     }
                     Received::Application {
                         group,
                         sender,
                         plaintext,
-                    } => on_application(&mut st, &group, &sender, &plaintext, &mut events),
+                    } => {
+                        if let Some(g) =
+                            on_application(&mut st, &group, &sender, &plaintext, &mut events)
+                        {
+                            gossip.retain(|(c, _)| c != &g.0);
+                            gossip.push(g);
+                        }
+                    }
                 }
             }
             for m in expire(&mut st.data, crate::core::now_ms()).0 {
@@ -798,6 +912,15 @@ impl Shared {
             // A Welcome used up one of our key packages.
             self.replenish().await?;
         }
+        // Key log checks: who the new conversations are with, and whether the heads
+        // people sent match this device's log. Problems surface as warnings, not as a
+        // dropped connection.
+        for peer in new_peers {
+            let _ = self.watch_contact(&peer).await;
+        }
+        for (conv, head) in gossip {
+            let _ = self.check_gossip(&conv, &head).await;
+        }
         Ok(())
     }
 }
@@ -806,7 +929,7 @@ fn on_joined(
     st: &mut State,
     group: Vec<u8>,
     members: &[sotto_identity::DeviceCertificate],
-) -> Option<CoreEvent> {
+) -> Option<(CoreEvent, AccountId)> {
     let mut peers: Vec<AccountId> = members
         .iter()
         .map(|c| AccountId::new(c.account_key.account_id()))
@@ -835,7 +958,7 @@ fn on_joined(
             unread: 0,
         }),
     }
-    Some(CoreEvent::ConversationChanged { id })
+    Some((CoreEvent::ConversationChanged { id }, peer.clone()))
 }
 
 fn on_application(
@@ -844,21 +967,18 @@ fn on_application(
     sender: &sotto_identity::DeviceCertificate,
     plaintext: &[u8],
     events: &mut Vec<CoreEvent>,
-) {
-    let Ok(env) = serde_json::from_slice::<Envelope>(plaintext) else {
-        return;
-    };
+) -> Option<(ConversationId, sotto_kt::wire::SignedHead)> {
+    let env = serde_json::from_slice::<Envelope>(plaintext).ok()?;
     let from = AccountId::new(sender.account_key.account_id());
     if from == st.me {
-        return;
+        return None;
     }
-    let Some(conv) = st.conversation_for_group(group) else {
-        return;
-    };
+    let conv = st.conversation_for_group(group)?;
     if conv.peer != from {
-        return;
+        return None;
     }
     let conv_id = conv.id.clone();
+    let gossip = env.head.clone().map(|h| (conv_id.clone(), h));
     match env.body {
         Body::Text {
             id,
@@ -905,6 +1025,7 @@ fn on_application(
             }
         }
     }
+    gossip
 }
 
 /// What to tell the user about a connection problem: the network error's own words,
@@ -951,6 +1072,9 @@ async fn sync_loop(shared: Arc<Shared>) {
         }
         set(&shared, true, None);
         backoff = Duration::from_secs(1);
+        // Key log problems are reported as warnings; they don't mean the connection
+        // dropped.
+        let _ = shared.watch().await;
         let mut stock_checked = tokio::time::Instant::now();
         loop {
             // Claims that never turned into a Welcome still use up key packages.
@@ -961,6 +1085,7 @@ async fn sync_loop(shared: Arc<Shared>) {
                     tokio::time::sleep(backoff).await;
                     break;
                 }
+                let _ = shared.watch().await;
             }
             let r = match delivery.fetch(FETCH_WAIT).await {
                 Ok(batch) if batch.is_empty() => shared.flush().await,

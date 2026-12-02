@@ -122,13 +122,13 @@ registry! {
     HardwareDeviceKeys   => "identity.device-keys",   "Hardware device keys",           Mvp,   Some(2),  Stub,
         "P-256 device keys in Secure Enclave / TPM / StrongBox, unlocked by biometrics or PIN. Until then, keys are sealed with a passphrase (Argon2id).";
     AnonymousAccount     => "identity.anonymous",     "Anonymous account",              Mvp,   Some(2),  Working,
-        "Account is a public key; no phone number or email. Optional usernames arrive with key transparency.";
+        "Account is a public key; no phone number or email. Usernames are registered in the key transparency log.";
     LocalStorage         => "storage.local-db",       "Encrypted local database",       Mvp,   Some(3),  Working,
         "Messages, settings and MLS state, encrypted on disk with this device's local key (XChaCha20-Poly1305).";
     DirectMessages       => "messaging.dm",           "Direct messages",                Mvp,   Some(3),  Working,
         "MLS-encrypted DMs (2-member groups) through the delivery service, with encrypted delivery receipts.";
-    KeyTransparency      => "trust.key-transparency", "Key transparency",               Mvp,   Some(4),  Stub,
-        "Append-only key log with client proof checks; blocks silent key substitution.";
+    KeyTransparency      => "trust.key-transparency", "Key transparency",               Mvp,   Some(4),  Working,
+        "Append-only key log of every device and username, with client proof checks, log gossip between contacts and self-monitoring; a swapped key shows a warning.";
     Groups               => "messaging.groups",       "Groups (up to 100)",             Mvp,   Some(5),  Stub,
         "MLS groups with visible membership and device changes.";
     SealedSender         => "delivery.sealed-sender", "Sealed sender",                  Mvp,   Some(5),  NotStarted,

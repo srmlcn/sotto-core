@@ -2485,6 +2485,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "data-encoding",
+ "ed25519-dalek",
  "quinn",
  "reqwest",
  "rustls",
@@ -2494,6 +2495,8 @@ dependencies = [
  "sha2 0.10.9",
  "sotto-delivery",
  "sotto-identity",
+ "sotto-kt",
+ "sotto-kt-log",
  "sotto-mls",
  "tempfile",
  "thiserror",
@@ -2505,7 +2508,7 @@ dependencies = [
 [[package]]
 name = "sotto-delivery"
 version = "0.1.0"
-source = "git+https://github.com/srmlcn/sotto-server?rev=dd7f9ae061df8396bca8205790aa4922ef5e3999#dd7f9ae061df8396bca8205790aa4922ef5e3999"
+source = "git+https://github.com/srmlcn/sotto-server?rev=c215000706826438872bd9c39484ce6afad98a55#c215000706826438872bd9c39484ce6afad98a55"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2520,6 +2523,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sotto-kt-log",
  "tokio",
  "tower",
 ]
@@ -2542,6 +2546,34 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "sotto-kt"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "data-encoding",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sotto-identity",
+]
+
+[[package]]
+name = "sotto-kt-log"
+version = "0.1.0"
+source = "git+https://github.com/srmlcn/sotto-server?rev=c215000706826438872bd9c39484ce6afad98a55#c215000706826438872bd9c39484ce6afad98a55"
+dependencies = [
+ "base64 0.22.1",
+ "data-encoding",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "p256",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

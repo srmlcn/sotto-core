@@ -37,16 +37,9 @@ async fn every_stub_call_reports_its_feature() {
     let chan = || ChannelId::new("ch1");
     let comm = || CommunityId::new("co1");
 
-    expect_stub(c.trust_checks().await, F::KeyTransparency, s);
-
     expect_stub(
         c.create_identity(DeviceProtection::Platform).await,
         F::HardwareDeviceKeys,
-        s,
-    );
-    expect_stub(
-        c.set_username(Some("x".into())).await,
-        F::KeyTransparency,
         s,
     );
 
@@ -57,11 +50,6 @@ async fn every_stub_call_reports_its_feature() {
         s,
     );
     expect_stub(c.revoke_device(DeviceId::new("d")).await, F::MultiDevice, s);
-
-    expect_stub(c.contacts().await, F::KeyTransparency, s);
-    expect_stub(c.lookup_username("bob".into()).await, F::KeyTransparency, s);
-    expect_stub(c.safety_number(acct()).await, F::KeyTransparency, s);
-    expect_stub(c.mark_verified(acct()).await, F::KeyTransparency, s);
 
     expect_stub(
         c.react(MessageId::new("m"), "+1".into()).await,
@@ -190,7 +178,7 @@ fn registry_is_consistent() {
     }
     assert_eq!(core().features().len(), Feature::ALL.len());
 
-    // Milestones 1 to 3 deliver exactly these.
+    // Milestones 1 to 4 deliver exactly these.
     let working: Vec<_> = Feature::ALL
         .iter()
         .filter(|f| f.info().status >= FeatureStatus::Working)
@@ -203,6 +191,7 @@ fn registry_is_consistent() {
             &Feature::AnonymousAccount,
             &Feature::LocalStorage,
             &Feature::DirectMessages,
+            &Feature::KeyTransparency,
             &Feature::SelfHosting,
         ]
     );
