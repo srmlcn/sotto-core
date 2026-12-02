@@ -627,7 +627,11 @@ pub fn audit(entries: &[Vec<u8>], head: &wire::SignedHead) -> std::result::Resul
                 let device = a
                     .devices
                     .iter()
-                    .find(|(c, _)| String::from(c.device_key.clone()) == claim.device_key)
+                    .find(|(c, _)| {
+                        // The server reads keys case-insensitively; so does this check.
+                        String::from(c.device_key.clone())
+                            .eq_ignore_ascii_case(claim.device_key.trim())
+                    })
                     .ok_or_else(|| bad("claim signed by a device not on the account"))?;
                 let sig = STANDARD
                     .decode(&claim.signature)

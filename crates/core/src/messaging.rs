@@ -177,6 +177,9 @@ struct Shared {
     /// can still write (the sync task included), unless [`Messenger::close`] takes it
     /// after closing the state.
     dir_lock: StdMutex<Option<DirLock>>,
+    /// One key log round trip at a time: each request proves from the last trusted
+    /// size, so two in flight would each be checked against a head the other moved.
+    kt_turn: Mutex<()>,
 }
 
 struct State {
@@ -344,6 +347,7 @@ impl Messenger {
                 flushing: Mutex::new(()),
                 username: StdMutex::new(username),
                 dir_lock: StdMutex::new(Some(dir_lock)),
+                kt_turn: Mutex::new(()),
             }),
             sync: StdMutex::new(None),
             rt,
@@ -490,6 +494,7 @@ impl Messenger {
             }
         }
         if verified.is_empty() {
+            self.shared.commit(st, events).await?;
             return Err(CoreError::invalid_state(
                 "that account has no devices on this server yet. They need to open Sotto, connected to the same server, first",
             ));
@@ -866,7 +871,7 @@ impl Shared {
         let mut events = Vec::new();
         let mut joined = false;
         let mut gossip: Vec<(ConversationId, sotto_kt::wire::SignedHead)> = Vec::new();
-        let mut new_peers: Vec<AccountId> = Vec::new();
+        let mut new_peers: Vec<(AccountId, Vec<sotto_identity::DeviceCertificate>)> = Vec::new();
         let ids: Vec<String> = batch.iter().map(|i| i.id.clone()).collect();
         {
             let mut st = self.state.lock().await;
@@ -881,7 +886,12 @@ impl Shared {
                         joined = true;
                         if let Some((e, peer)) = on_joined(&mut st, group, &members) {
                             events.push(e);
-                            new_peers.push(peer);
+                            let theirs = members
+                                .iter()
+                                .filter(|c| c.account_key.account_id() == peer.as_str())
+                                .cloned()
+                                .collect();
+                            new_peers.push((peer, theirs));
                         }
                     }
                     Received::Application {
@@ -892,8 +902,11 @@ impl Shared {
                         if let Some(g) =
                             on_application(&mut st, &group, &sender, &plaintext, &mut events)
                         {
-                            gossip.retain(|(c, _)| c != &g.0);
-                            gossip.push(g);
+                            // Every distinct head: any one of them may be the
+                            // evidence of a fork.
+                            if !gossip.iter().any(|(_, h)| h == &g.1) {
+                                gossip.push(g);
+                            }
                         }
                     }
                 }
@@ -915,8 +928,9 @@ impl Shared {
         // Key log checks: who the new conversations are with, and whether the heads
         // people sent match this device's log. Problems surface as warnings, not as a
         // dropped connection.
-        for peer in new_peers {
+        for (peer, devices) in new_peers {
             let _ = self.watch_contact(&peer).await;
+            let _ = self.check_members(&peer, &devices).await;
         }
         for (conv, head) in gossip {
             let _ = self.check_gossip(&conv, &head).await;

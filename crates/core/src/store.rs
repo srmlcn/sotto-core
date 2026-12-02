@@ -84,7 +84,10 @@ pub struct LocalData {
 pub struct KeyLogView {
     /// Server address without pin.
     pub server: String,
-    pub trusted: sotto_kt::Trusted,
+    /// The last head this device checked. `None` when the server was caught before
+    /// any of its heads checked out.
+    #[serde(default)]
+    pub trusted: Option<sotto_kt::Trusted>,
     /// Set once the server is caught misbehaving; lookups are refused from then on.
     #[serde(default)]
     pub broken: Option<String>,

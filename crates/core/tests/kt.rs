@@ -185,10 +185,11 @@ async fn a_server_that_swaps_bobs_key_is_caught() {
     // Bob's own app watches his username and sees it given away.
     let mine = check(&bob.core, "Your account is as you set it").await;
     assert_eq!(mine.result, CheckResult::Fail);
-    assert!(mine
-        .detail
-        .unwrap()
-        .contains("@bob now points to another account"));
+    let detail = mine.detail.unwrap();
+    assert!(
+        detail.contains("@bob now points to another account"),
+        "{detail}"
+    );
     let mut bob_warned = Vec::new();
     drain_warnings(&mut bob_events, &mut bob_warned);
     assert!(
@@ -296,11 +297,42 @@ async fn a_device_you_did_not_add_is_reported() {
     let again = check(&bob, "Your account is as you set it").await;
     assert_eq!(again.result, CheckResult::Pass);
 
+    // A second device added later is warned about too, though the text is the same.
+    let second_dir = tempfile::tempdir().unwrap();
+    let mut cfg = CoreConfig::new(second_dir.path(), "also not Bob");
+    cfg.kdf_cost = CHEAP;
+    let second = Core::new(cfg);
+    second
+        .restore_identity(
+            new.recovery_phrase.clone(),
+            DeviceProtection::Passphrase(pass()),
+        )
+        .await
+        .unwrap();
+    second.set_server_url(server.url.clone()).await.unwrap();
+    let s = server.service.clone();
+    eventually("the second device is logged", || {
+        let s = s.clone();
+        async move { s.kt().size() >= logged + 2 }
+    })
+    .await;
+    let third = check(&bob, "Your account is as you set it").await;
+    assert_eq!(third.result, CheckResult::Fail, "{third:?}");
+    drain_warnings(&mut bob_events, &mut warned);
+    assert_eq!(
+        warned
+            .iter()
+            .filter(|w| w.contains("A new device was added to your account"))
+            .count(),
+        2,
+        "{warned:?}"
+    );
+
     // Alice sees it in the conversation, as every device change is shown.
     alice.core.trust_checks().await.unwrap();
     assert!(system_notes(&alice.core, &conv.id)
         .await
-        .contains(&"@bob added a new device.".to_owned()));
+        .contains(&"@bob added 2 new devices.".to_owned()));
     server.task.abort();
 }
 
