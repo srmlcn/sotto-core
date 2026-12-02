@@ -2508,7 +2508,7 @@ dependencies = [
 [[package]]
 name = "sotto-delivery"
 version = "0.1.0"
-source = "git+https://github.com/srmlcn/sotto-server?rev=802085e340db0ed53a04b7fd2cc0c901d82f6d90#802085e340db0ed53a04b7fd2cc0c901d82f6d90"
+source = "git+https://github.com/srmlcn/sotto-server?rev=dc2943b8960c07fa1eb6b2c19a2a3f95ee54ce5e#dc2943b8960c07fa1eb6b2c19a2a3f95ee54ce5e"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2564,7 +2564,7 @@ dependencies = [
 [[package]]
 name = "sotto-kt-log"
 version = "0.1.0"
-source = "git+https://github.com/srmlcn/sotto-server?rev=802085e340db0ed53a04b7fd2cc0c901d82f6d90#802085e340db0ed53a04b7fd2cc0c901d82f6d90"
+source = "git+https://github.com/srmlcn/sotto-server?rev=dc2943b8960c07fa1eb6b2c19a2a3f95ee54ce5e#dc2943b8960c07fa1eb6b2c19a2a3f95ee54ce5e"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
