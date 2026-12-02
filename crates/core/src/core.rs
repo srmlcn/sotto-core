@@ -503,17 +503,42 @@ impl Core {
         Ok(self.messenger().await?.conversations().await)
     }
 
-    /// Opens a DM with an account (or returns the existing one), found by
-    /// [`Core::lookup_username`] or pasted as an account ID. Only devices the key log
-    /// lists for that account are added. Needs a username of your own first.
+    /// The DM with a friend. Anyone else needs a friend request first
+    /// ([`Core::send_friend_request`]).
     pub async fn start_dm(&self, contact: AccountId) -> Result<ConversationSummary> {
+        self.messenger().await?.start_dm(contact.as_str()).await
+    }
+
+    // ---- Friends (milestone 5) ------------------------------------------------------
+
+    /// Asks an account to be friends: found by [`Core::lookup_username`], or pasted as
+    /// an account ID. Only devices the key log lists for that account get the request.
+    /// Needs a username of your own first. The server limits how many requests a device
+    /// sends per day. If they already asked you, this accepts their request.
+    pub async fn send_friend_request(&self, contact: AccountId) -> Result<Contact> {
         let m = self.messenger().await?;
         if m.username().is_none() {
             return Err(CoreError::invalid_state(
                 "pick a username first (Settings → My account)",
             ));
         }
-        m.start_dm(contact.as_str()).await
+        m.send_friend_request(contact.as_str()).await
+    }
+
+    /// Accepts a friend request and opens the DM.
+    pub async fn accept_friend_request(&self, contact: AccountId) -> Result<ConversationSummary> {
+        self.messenger()
+            .await?
+            .accept_friend_request(&contact)
+            .await
+    }
+
+    /// Declines a friend request. They aren't told.
+    pub async fn decline_friend_request(&self, contact: AccountId) -> Result<()> {
+        self.messenger()
+            .await?
+            .decline_friend_request(&contact)
+            .await
     }
 
     /// Up to `limit` messages before `before` (or the newest), oldest first. Marks the
@@ -572,37 +597,47 @@ impl Core {
 
     // ---- Groups (milestone 5) -------------------------------------------------------
 
+    /// Creates a group with friends. At most ten people, you included.
     pub async fn create_group(
         &self,
         name: String,
         members: Vec<AccountId>,
     ) -> Result<ConversationSummary> {
-        if name.trim().is_empty() {
-            return Err(CoreError::invalid_input("group name is empty"));
-        }
-        let _ = members;
-        stub(Feature::Groups, "create_group")
+        self.messenger().await?.create_group(&name, &members).await
     }
 
+    /// Everyone in a group, you first.
     pub async fn group_members(&self, group: ConversationId) -> Result<Vec<Member>> {
-        let _ = group;
-        stub(Feature::Groups, "group_members")
+        self.messenger().await?.group_members(&group).await
     }
 
+    /// Adds a friend to a group. Any member can.
     pub async fn add_member(&self, group: ConversationId, member: AccountId) -> Result<()> {
-        let _ = (group, member);
-        stub(Feature::Groups, "add_member")
+        self.messenger().await?.add_member(&group, &member).await
     }
 
-    /// Removal rotates the group's keys.
+    /// Always refused: nobody can remove anyone from a group (Spencer's decision,
+    /// 2026-12-02). Members leave on their own with [`Core::leave_group`].
     pub async fn remove_member(&self, group: ConversationId, member: AccountId) -> Result<()> {
         let _ = (group, member);
-        stub(Feature::Groups, "remove_member")
+        Err(CoreError::invalid_state(
+            "nobody can remove anyone from a group; members can leave on their own",
+        ))
     }
 
+    /// Leaves a group. It disappears from your list straight away; another member's
+    /// device rotates the group's keys without you.
     pub async fn leave_group(&self, group: ConversationId) -> Result<()> {
-        let _ = group;
-        stub(Feature::Groups, "leave_group")
+        self.messenger().await?.leave_group(&group).await
+    }
+
+    /// Renames a group, for everyone in it. Any member can.
+    pub async fn rename_group(
+        &self,
+        group: ConversationId,
+        name: String,
+    ) -> Result<ConversationSummary> {
+        self.messenger().await?.rename_group(&group, &name).await
     }
 
     // ---- Communities (milestone 8) ---------------------------------------------------

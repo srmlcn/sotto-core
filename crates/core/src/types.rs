@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 macro_rules! id_type {
     ($($(#[$m:meta])* $name:ident;)*) => {$(
         $(#[$m])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(pub String);
 
@@ -136,6 +136,25 @@ pub struct Contact {
     pub verified: bool,
     /// Whether the latest key-transparency proof for this contact checked out.
     pub kt_ok: bool,
+    /// Where a friendship stands. Only friends can message each other (Spencer's
+    /// decision, 2026-12-02); everyone else gets a friend request.
+    #[serde(default)]
+    pub friend: FriendState,
+}
+
+/// Friendship with one account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FriendState {
+    /// Not friends: someone you share a group with, say.
+    #[default]
+    None,
+    /// You sent a friend request; they haven't accepted it. (A declined request looks
+    /// the same: declining is silent.)
+    RequestSent,
+    /// They sent you a friend request.
+    RequestReceived,
+    Friends,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +400,12 @@ pub enum CoreEvent {
     ConversationChanged {
         id: ConversationId,
     },
+    /// A conversation went away: you declined a request or left a group.
+    ConversationRemoved {
+        id: ConversationId,
+    },
+    /// A friend request arrived or was answered, or a contact's details changed.
+    ContactsChanged,
     TransferProgress {
         transfer: Transfer,
     },

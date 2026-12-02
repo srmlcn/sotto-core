@@ -129,12 +129,12 @@ registry! {
         "MLS-encrypted DMs (2-member groups) through the delivery service, with encrypted delivery receipts.";
     KeyTransparency      => "trust.key-transparency", "Key transparency",               Mvp,   Some(4),  Working,
         "Append-only key log of every device and username, with client proof checks, log gossip between contacts and self-monitoring; a swapped key shows a warning.";
-    Groups               => "messaging.groups",       "Groups (up to 100)",             Mvp,   Some(5),  Stub,
-        "MLS groups with visible membership and device changes.";
-    SealedSender         => "delivery.sealed-sender", "Sealed sender",                  Mvp,   Some(5),  NotStarted,
-        "Messages carry no sender on the outside; the server can't name who sent them.";
-    OfflineQueue         => "delivery.offline-queue", "Offline queue",                  Mvp,   Some(5),  NotStarted,
-        "Ciphertext held per device mailbox until fetched or 30 days.";
+    Groups               => "messaging.groups",       "Friends and groups (up to 10)",  Mvp,   Some(5),  Working,
+        "Friend requests; MLS groups of up to ten friends that any member can rename or add to, and anyone can leave. Nobody can remove anyone.";
+    SealedSender         => "delivery.sealed-sender", "Sealed sender",                  Mvp,   Some(5),  Working,
+        "Messages carry no sender on the outside; the server can't name who sent them. Only friend requests are sent signed in.";
+    OfflineQueue         => "delivery.offline-queue", "Offline queue",                  Mvp,   Some(5),  Working,
+        "Ciphertext held per device mailbox until fetched or 30 days; offline members catch up on group changes and messages.";
     EncryptedFiles       => "files.transfer",         "Encrypted files",                Mvp,   Some(6),  Stub,
         "Large, resumable files; the server stores ciphertext and sees only sizes.";
     Calls                => "media.calls",            "Voice and video calls",          V1,    Some(7),  Stub,

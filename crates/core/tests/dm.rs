@@ -23,8 +23,8 @@ async fn two_devices_message_and_the_server_sees_only_ciphertext() {
     let alice = person(&server, "alice").await;
     let bob = person(&server, "bob").await;
 
-    // Alice opens a DM with Bob's account ID; Bob's device joins from the Welcome.
-    let conv = alice.core.start_dm(bob.account.clone()).await.unwrap();
+    // Alice sends Bob a friend request by account ID; once he accepts, the DM opens.
+    let conv = befriend(&alice, &bob).await;
     assert_eq!(conv.kind, ConversationKind::Direct);
     eventually("Bob sees the conversation", || async {
         !bob.core.conversations().await.unwrap().is_empty()
@@ -141,7 +141,7 @@ async fn unsent_messages_fail_and_can_be_retried() {
     let server = Server::start().await;
     let alice = person(&server, "alice").await;
     let bob = person(&server, "bob").await;
-    let conv = alice.core.start_dm(bob.account.clone()).await.unwrap();
+    let conv = befriend(&alice, &bob).await;
     eventually("Bob joins", || async {
         !bob.core.conversations().await.unwrap().is_empty()
     })
@@ -177,16 +177,19 @@ async fn unsent_messages_fail_and_can_be_retried() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn start_dm_checks_who_you_mean() {
+async fn friend_requests_check_who_you_mean() {
     let server = Server::start().await;
     let alice = person(&server, "alice").await;
 
-    let bad = alice.core.start_dm(AccountId::new("not-an-account")).await;
+    let bad = alice
+        .core
+        .send_friend_request(AccountId::new("not-an-account"))
+        .await;
     assert!(
         matches!(bad, Err(CoreError::InvalidInput { .. })),
         "{bad:?}"
     );
-    let own = alice.core.start_dm(alice.account.clone()).await;
+    let own = alice.core.send_friend_request(alice.account.clone()).await;
     assert!(
         matches!(own, Err(CoreError::InvalidInput { .. })),
         "{own:?}"
@@ -200,7 +203,7 @@ async fn start_dm_checks_who_you_mean() {
         .create_identity(DeviceProtection::Passphrase(pass()))
         .await
         .unwrap();
-    let none = alice.core.start_dm(stranger.account).await;
+    let none = alice.core.send_friend_request(stranger.account).await;
     assert!(
         matches!(none, Err(CoreError::InvalidState { .. })),
         "{none:?}"
@@ -236,7 +239,11 @@ async fn a_server_with_a_different_key_is_refused() {
     // Same address, new key: an impostor, as far as Alice can tell.
     let addr = server.stop().await;
     let impostor = Server::start_on(addr, Identity::generate().unwrap()).await;
-    let err = alice.core.start_dm(someone.clone()).await.unwrap_err();
+    let err = alice
+        .core
+        .send_friend_request(someone.clone())
+        .await
+        .unwrap_err();
     assert!(
         matches!(&err, CoreError::Network { message } if message.contains("key has changed") && message.contains(&impostor.pin)),
         "{err:?}"
@@ -245,7 +252,7 @@ async fn a_server_with_a_different_key_is_refused() {
     alice.core.lock().await.unwrap();
     alice.core.unlock(pass()).await.unwrap();
     assert!(matches!(
-        alice.core.start_dm(someone.clone()).await,
+        alice.core.send_friend_request(someone.clone()).await,
         Err(CoreError::Network { .. })
     ));
 
@@ -255,7 +262,7 @@ async fn a_server_with_a_different_key_is_refused() {
         .set_server_url(format!("{}#{}", impostor.url, impostor.pin))
         .await
         .unwrap();
-    let r = alice.core.start_dm(someone).await;
+    let r = alice.core.send_friend_request(someone).await;
     assert!(
         matches!(r, Err(CoreError::InvalidState { .. })),
         "reached the server, which has no devices for that account: {r:?}"

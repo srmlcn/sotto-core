@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use sotto_identity::vault::LocalKey;
 
 use crate::error::{CoreError, Result};
-use crate::types::{AccountId, ConversationId, Message, MessageId, Settings};
+use crate::types::{
+    AccountId, ConversationId, ConversationKind, FriendState, Message, MessageId, Settings,
+};
 
 /// File name inside the data directory.
 pub const STORE_FILE: &str = "local.db";
@@ -28,6 +30,10 @@ const AAD: &[u8] = b"sotto/local-db/v1";
 #[serde(rename_all = "camelCase")]
 pub struct StoredConversation {
     pub id: ConversationId,
+    #[serde(default = "direct")]
+    pub kind: ConversationKind,
+    /// The other person, for a DM. Empty for a group.
+    #[serde(default)]
     pub peer: AccountId,
     /// MLS groups that carry this DM. Normally one; two if both people started the DM
     /// at the same moment. Everyone sends on the smallest, so both sides converge.
@@ -36,6 +42,28 @@ pub struct StoredConversation {
     pub created_at_ms: u64,
     pub last_activity_ms: Option<u64>,
     pub unread: u32,
+    /// A group's name, last writer wins.
+    #[serde(default)]
+    pub name: Option<GroupName>,
+    /// This device asked to leave the group and waits for another member to commit it.
+    /// The conversation is hidden meanwhile.
+    #[serde(default)]
+    pub leaving: bool,
+}
+
+fn direct() -> ConversationKind {
+    ConversationKind::Direct
+}
+
+/// A group name and who set it when. Renames race; the latest `(set_at_ms, by)` wins
+/// on every device.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupName {
+    pub set_at_ms: u64,
+    /// Device ID of the member who set it.
+    pub by: String,
+    pub text: String,
 }
 
 impl StoredConversation {
@@ -76,6 +104,60 @@ pub struct LocalData {
     /// Trust warnings shown so far, oldest first (capped), so one isn't repeated.
     #[serde(default)]
     pub trust_warnings: Vec<TrustNote>,
+    /// This device's delivery token (base64). Whoever has it can put mail in this
+    /// device's mailbox without signing in; it's shared only inside MLS.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Other devices' delivery tokens.
+    #[serde(default)]
+    pub tokens: Vec<StoredToken>,
+    /// Sent messages still waiting for receipts, and from which accounts.
+    #[serde(default)]
+    pub awaiting: Vec<Awaiting>,
+    /// A group change this device made that the server hasn't confirmed yet.
+    #[serde(default)]
+    pub pending_commit: Option<PendingCommit>,
+    /// Data format version. 0: before friends (milestone 5).
+    #[serde(default)]
+    pub version: u32,
+}
+
+/// Current [`LocalData::version`].
+pub const DATA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredToken {
+    pub device: String,
+    /// base64
+    pub token: String,
+    /// Sent by the device itself, rather than passed on by someone else. A device's own
+    /// word always replaces a relayed one.
+    pub own: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Awaiting {
+    pub message: MessageId,
+    pub accounts: Vec<AccountId>,
+}
+
+/// A commit waiting on the server, with where it goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCommit {
+    #[serde(with = "b64_bytes")]
+    pub group: Vec<u8>,
+    #[serde(with = "b64_bytes")]
+    pub commit: Vec<u8>,
+    /// Every other current member device.
+    pub to: Vec<String>,
+    #[serde(default, with = "b64_opt")]
+    pub welcome: Option<Vec<u8>>,
+    /// The devices the commit adds.
+    #[serde(default)]
+    pub added: Vec<String>,
 }
 
 /// What this device knows about one server's key log.
@@ -103,6 +185,8 @@ pub struct StoredContact {
     pub verified: bool,
     /// Whether the last key log check of this contact passed.
     pub kt_ok: bool,
+    #[serde(default)]
+    pub friend: FriendState,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +221,67 @@ impl LocalData {
     pub fn contact(&self, account: &AccountId) -> Option<&StoredContact> {
         self.contacts.iter().find(|c| &c.account == account)
     }
+
+    pub fn friend_state(&self, account: &AccountId) -> FriendState {
+        self.contact(account)
+            .map_or(FriendState::None, |c| c.friend)
+    }
+
+    /// The contact entry for `account`, made if there isn't one.
+    pub fn contact_mut(&mut self, account: &AccountId) -> &mut StoredContact {
+        if let Some(i) = self.contacts.iter().position(|c| &c.account == account) {
+            return &mut self.contacts[i];
+        }
+        self.contacts.push(StoredContact {
+            account: account.clone(),
+            username: None,
+            devices: Vec::new(),
+            verified: false,
+            kt_ok: true,
+            friend: FriendState::None,
+        });
+        self.contacts.last_mut().expect("just pushed")
+    }
+
+    /// A device's delivery token, if known.
+    pub fn token_of(&self, device: &str) -> Option<Vec<u8>> {
+        use base64::Engine;
+        self.tokens
+            .iter()
+            .find(|t| t.device == device)
+            .and_then(|t| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&t.token)
+                    .ok()
+            })
+    }
+
+    /// Records a token. One a device sent for itself replaces anything; a relayed one
+    /// only fills a gap.
+    pub fn learn_token(&mut self, device: &str, token: &str, own: bool) -> bool {
+        match self.tokens.iter_mut().find(|t| t.device == device) {
+            Some(t) if t.token == token => {
+                if own && !t.own {
+                    t.own = true;
+                }
+                false
+            }
+            Some(t) if own || !t.own => {
+                t.token = token.to_owned();
+                t.own = own;
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.tokens.push(StoredToken {
+                    device: device.to_owned(),
+                    token: token.to_owned(),
+                    own,
+                });
+                true
+            }
+        }
+    }
 }
 
 /// One payload for the delivery server, and what it's for.
@@ -148,6 +293,10 @@ pub struct Outbound {
     pub to: Vec<String>,
     #[serde(with = "b64_bytes")]
     pub payload: Vec<u8>,
+    /// More payloads for the same devices, sent in the same request after `payload`
+    /// (a friend request's Welcome is followed by the requester's delivery token).
+    #[serde(default, with = "b64_list", skip_serializing_if = "Vec::is_empty")]
+    pub then: Vec<Vec<u8>>,
     pub kind: OutboundKind,
     pub queued_at_ms: u64,
 }
@@ -159,12 +308,26 @@ pub struct Outbound {
     rename_all_fields = "camelCase"
 )]
 pub enum OutboundKind {
-    /// A new DM's Welcome to the other person's devices.
+    /// A DM Welcome from before friend requests. Sent like a friend request.
     Welcome,
+    /// A friend request to `account`: the one kind sent signed in (and rate-limited).
+    Request { account: AccountId },
+    /// This device's delivery token for a friend from before friend requests, who
+    /// doesn't have it yet. Sent signed in, like a request.
+    Introduce,
     /// One of this device's text messages.
     Text { message: MessageId },
     /// A delivery receipt for messages this device received.
     Receipt,
+    /// Anything else for a conversation (tokens, renames, accepts, leaving), sealed.
+    Control,
+}
+
+impl OutboundKind {
+    /// Sent signed in, through the friend-request path, rather than sealed.
+    pub fn signed_in(&self) -> bool {
+        matches!(self, Self::Welcome | Self::Request { .. } | Self::Introduce)
+    }
 }
 
 /// Where the local database lives and the key that opens it.
@@ -284,6 +447,26 @@ mod b64_bytes {
         STANDARD
             .decode(String::deserialize(d)?)
             .map_err(serde::de::Error::custom)
+    }
+}
+
+mod b64_opt {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[allow(clippy::ref_option)]
+    pub fn serialize<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(b) => s.serialize_some(&STANDARD.encode(b)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|s| STANDARD.decode(s).map_err(serde::de::Error::custom))
+            .transpose()
     }
 }
 
