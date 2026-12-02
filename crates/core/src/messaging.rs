@@ -95,10 +95,13 @@ enum Body {
     },
     /// The friend request this DM started with is accepted.
     Accept {},
-    /// A group's name.
+    /// A group's name. `set_at_ms` and `by` (the renaming device) order renames; `by`
+    /// is given when a member passes on someone else's name to a newcomer.
     GroupMeta {
         name: String,
         set_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
 }
 
@@ -943,12 +946,23 @@ impl Shared {
                     .iter()
                     .map(|(d, t)| (d.clone(), t.clone(), item.payload.clone()))
                     .collect();
-                // Devices the server didn't reach (a stale token) are dropped too:
-                // sending again with the same token won't help.
-                (
-                    delivery.send_sealed(&items).await.map(|_rejected| ()),
-                    ready.into_iter().map(|(d, _)| d).collect::<Vec<_>>(),
-                )
+                // Devices the server turned away (a stale token, or a full mailbox)
+                // keep the item; their token rests for a while (see `token_refused`).
+                match delivery.send_sealed(&items).await {
+                    Ok(rejected) => {
+                        let reached: Vec<String> = ready
+                            .into_iter()
+                            .map(|(d, _)| d)
+                            .filter(|d| !rejected.contains(d))
+                            .collect();
+                        let mut st = self.state.lock().await;
+                        st.data.token_refused(&rejected);
+                        st.data.token_worked(&reached);
+                        drop(st);
+                        (Ok(()), reached)
+                    }
+                    Err(e) => (Err(e), Vec::new()),
+                }
             };
             let mut st = self.state.lock().await;
             if st.closed {
@@ -1084,6 +1098,15 @@ impl Shared {
         {
             // No group change of this device's is in flight while mail is processed.
             let _turn = self.group_turn.lock().await;
+            // A commit whose answer got lost must be settled first: if the server took
+            // it, this batch may already be in the new epoch. Until then the batch
+            // stays on the server, unacknowledged.
+            let pushed = self.push_commit().await;
+            if self.state.lock().await.data.pending_commit.is_some() {
+                return Err(pushed.err().unwrap_or_else(|| {
+                    CoreError::invalid_state("a group change is still waiting on the server")
+                }));
+            }
             let mut st = self.state.lock().await;
             for item in batch {
                 // Anything that doesn't decrypt or verify is dropped (and acknowledged):
@@ -1107,10 +1130,8 @@ impl Shared {
             // A Welcome used up one of our key packages.
             self.replenish().await?;
         }
-        for group in &out.to_commit {
-            // Losing to another member's commit is fine: theirs covers it.
-            let _ = self.commit_proposals(group).await;
-        }
+        // Leaves proposed in this batch (or left over from before) get committed.
+        self.commit_waiting_leaves().await;
         // Key log checks: who's in the new conversations, and whether the heads people
         // sent match this device's log. Problems surface as warnings, not as a dropped
         // connection.

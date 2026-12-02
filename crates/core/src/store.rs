@@ -134,6 +134,21 @@ pub struct StoredToken {
     /// Sent by the device itself, rather than passed on by someone else. A device's own
     /// word always replaces a relayed one.
     pub own: bool,
+    /// The server turned this token away (wrong token, or a full mailbox): don't try it
+    /// again before this time. Cleared when the token changes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub refused_until_ms: u64,
+    /// How many times in a row the server turned it away, for the backoff.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub refusals: u32,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +264,7 @@ impl LocalData {
         self.tokens
             .iter()
             .find(|t| t.device == device)
+            .filter(|t| t.refused_until_ms <= crate::core::now_ms())
             .and_then(|t| {
                 base64::engine::general_purpose::STANDARD
                     .decode(&t.token)
@@ -269,6 +285,8 @@ impl LocalData {
             Some(t) if own || !t.own => {
                 t.token = token.to_owned();
                 t.own = own;
+                t.refused_until_ms = 0;
+                t.refusals = 0;
                 true
             }
             Some(_) => false,
@@ -277,9 +295,39 @@ impl LocalData {
                     device: device.to_owned(),
                     token: token.to_owned(),
                     own,
+                    refused_until_ms: 0,
+                    refusals: 0,
                 });
                 true
             }
+        }
+    }
+
+    /// The server turned these devices' tokens away. Their mail stays queued and is
+    /// tried again after a backoff (a minute, doubling up to an hour), or as soon as a
+    /// new token arrives: a full mailbox drains, and a stale token gets replaced.
+    pub fn token_refused(&mut self, devices: &[String]) {
+        let now = crate::core::now_ms();
+        for t in self
+            .tokens
+            .iter_mut()
+            .filter(|t| devices.contains(&t.device))
+        {
+            let wait = (60_000u64 << t.refusals.min(6)).min(3_600_000);
+            t.refusals = t.refusals.saturating_add(1);
+            t.refused_until_ms = now.saturating_add(wait);
+        }
+    }
+
+    /// The server took mail for these devices: their tokens work.
+    pub fn token_worked(&mut self, devices: &[String]) {
+        for t in self
+            .tokens
+            .iter_mut()
+            .filter(|t| devices.contains(&t.device))
+        {
+            t.refused_until_ms = 0;
+            t.refusals = 0;
         }
     }
 }
@@ -518,6 +566,31 @@ mod b64_pairs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_token_rests_then_comes_back_or_is_replaced() {
+        let mut d = LocalData::default();
+        d.learn_token("dev", "AAAA", true);
+        assert!(d.token_of("dev").is_some());
+        d.token_refused(&["dev".to_owned()]);
+        // Resting: mail for it stays queued but isn't tried.
+        assert!(d.token_of("dev").is_none());
+        let t = &d.tokens[0];
+        assert_eq!(t.refusals, 1);
+        assert!(t.refused_until_ms > crate::core::now_ms() + 50_000);
+        // Refused again: the wait doubles.
+        d.tokens[0].refused_until_ms = 0;
+        d.token_refused(&["dev".to_owned()]);
+        assert!(d.tokens[0].refused_until_ms > crate::core::now_ms() + 110_000);
+        // A new token from the device itself is tried at once.
+        d.learn_token("dev", "BBBB", true);
+        assert!(d.token_of("dev").is_some());
+        assert_eq!(d.tokens[0].refusals, 0);
+        // And a token that works resets the backoff.
+        d.token_refused(&["dev".to_owned()]);
+        d.token_worked(&["dev".to_owned()]);
+        assert!(d.token_of("dev").is_some());
+    }
 
     #[test]
     fn one_holder_per_data_folder() {

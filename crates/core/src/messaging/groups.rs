@@ -25,6 +25,9 @@ use super::*;
 use crate::net::is_conflict;
 use crate::store::{GroupName, PendingCommit};
 
+/// Group names dated further ahead than this are ignored.
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// The words to show for a friend request the server turned down.
 pub(super) fn reason(e: &CoreError) -> String {
     match e {
@@ -75,8 +78,6 @@ pub(super) struct Handled {
     pub events: Vec<CoreEvent>,
     /// A Welcome used a key package.
     pub joined: bool,
-    /// Groups with leave proposals for this device to commit.
-    pub to_commit: Vec<Vec<u8>>,
     /// People to check in the key log: in which conversation, and their devices there.
     pub new_members: Vec<(ConversationId, AccountId, Vec<DeviceCertificate>)>,
     pub gossip: Vec<(ConversationId, sotto_kt::wire::SignedHead)>,
@@ -94,11 +95,8 @@ pub(super) fn on_received(st: &mut State, received: Received, out: &mut Handled)
             sender,
             plaintext,
         } => on_application(st, &group, &sender, &plaintext, out),
-        Received::Proposal { group, .. } => {
-            if st.conversation_for_group(&group).is_some() && !out.to_commit.contains(&group) {
-                out.to_commit.push(group);
-            }
-        }
+        // Stored with the group's MLS state; `commit_waiting_leaves` commits it.
+        Received::Proposal { .. } => {}
         Received::Changed {
             group,
             by,
@@ -296,13 +294,20 @@ fn on_application(
                     .push(CoreEvent::ConversationChanged { id: conv_id });
             }
         }
-        Body::GroupMeta { name, set_at_ms } => {
-            if is_dm {
+        Body::GroupMeta {
+            name,
+            set_at_ms,
+            by,
+        } => {
+            // A name dated more than a day ahead would win every later rename.
+            if is_dm || set_at_ms > crate::core::now_ms().saturating_add(DAY_MS) {
                 return;
             }
+            let sender_id = sender.device_key.id();
+            let forwarded = by.as_ref().is_some_and(|b| *b != sender_id);
             let candidate = GroupName {
                 set_at_ms,
-                by: sender.device_key.id(),
+                by: by.unwrap_or(sender_id),
                 text: name.trim().chars().take(MAX_GROUP_NAME).collect(),
             };
             let newer = conv.name.as_ref().is_none_or(|n| &candidate > n);
@@ -311,12 +316,15 @@ fn on_application(
                 if let Ok(c) = st.conversation_mut(&conv_id) {
                     c.name = Some(candidate);
                 }
-                let who = mention(&from);
-                st.note(
-                    &conv_id,
-                    format!("{who} named the group “{text}”."),
-                    &mut out.events,
-                );
+                // A name passed on to a newcomer isn't news.
+                if !forwarded {
+                    let who = mention(&from);
+                    st.note(
+                        &conv_id,
+                        format!("{who} named the group “{text}”."),
+                        &mut out.events,
+                    );
+                }
                 out.events
                     .push(CoreEvent::ConversationChanged { id: conv_id });
             }
@@ -551,6 +559,7 @@ fn after_commit(
             let meta = Body::GroupMeta {
                 name: n.text.clone(),
                 set_at_ms: n.set_at_ms,
+                by: Some(n.by.clone()),
             };
             st.send_in(&pc.group, pc.added.clone(), meta, OutboundKind::Control)?;
         }
@@ -577,15 +586,39 @@ impl Shared {
     /// Sends a commit this device made but couldn't confirm (a crash, a dropped
     /// connection), before any mail is processed.
     pub(super) async fn resume_commit(&self) -> Result<()> {
-        let _turn = self.group_turn.lock().await;
-        self.push_commit().await.map(|_| ())
+        {
+            let _turn = self.group_turn.lock().await;
+            self.push_commit().await?;
+        }
+        self.commit_waiting_leaves().await;
+        Ok(())
+    }
+
+    /// Commits leave proposals waiting in any group. They're found from the MLS state
+    /// rather than remembered separately, so one received just before a crash or a
+    /// failed send still gets committed. Losing to another member's commit is fine:
+    /// theirs covers it.
+    pub(super) async fn commit_waiting_leaves(&self) {
+        let groups: Vec<Vec<u8>> = {
+            let st = self.state.lock().await;
+            st.data
+                .conversations
+                .iter()
+                .filter(|c| c.kind == ConversationKind::Group)
+                .flat_map(|c| c.groups.iter().cloned())
+                .filter(|g| st.mls.has_leaves_to_commit(g))
+                .collect()
+        };
+        for group in groups {
+            let _ = self.commit_proposals(&group).await;
+        }
     }
 
     /// Sends the pending commit (and its Welcome) sealed. `Some(true)`: the server took
     /// it and it's applied. `Some(false)`: another member's commit came first, so it's
     /// dropped. `None`: there was none. A network failure leaves it pending. The
     /// caller holds `group_turn`.
-    async fn push_commit(&self) -> Result<Option<bool>> {
+    pub(super) async fn push_commit(&self) -> Result<Option<bool>> {
         let (pc, items) = {
             let st = self.state.lock().await;
             if st.closed {
@@ -611,7 +644,7 @@ impl Shared {
         };
         // With no member to send it to, the server can't order it against others.
         let sent = if pc.to.is_empty() || items.iter().any(|i| i.2 == pc.commit) {
-            self.delivery().send_sealed(&items).await.map(|_| ())
+            self.delivery().send_sealed(&items).await
         } else {
             Err(CoreError::invalid_state(
                 "Sotto can't reach the other members of this group yet. Try again in a moment.",
@@ -623,10 +656,32 @@ impl Shared {
         }
         let mut events = Vec::new();
         let result = match sent {
-            Ok(()) => {
+            Ok(rejected) => {
                 let before = st.accounts_in(&pc.group);
                 st.mls.merge_pending(&pc.group).map_err(mls_err)?;
                 st.data.pending_commit = None;
+                // The server has ordered the commit. Members it didn't reach yet (no
+                // token known, or turned away) get it, and newcomers their Welcome,
+                // from the outbox: ahead of anything sent in the new epoch.
+                let reached: Vec<String> = items
+                    .iter()
+                    .map(|i| i.0.clone())
+                    .filter(|d| !rejected.contains(d))
+                    .collect();
+                st.data.token_refused(&rejected);
+                st.data.token_worked(&reached);
+                let missed = |ds: &[String]| -> Vec<String> {
+                    ds.iter()
+                        .filter(|d| !reached.contains(d))
+                        .cloned()
+                        .collect()
+                };
+                let commit_to = missed(&pc.to);
+                st.queue(commit_to, pc.commit.clone(), OutboundKind::Control);
+                if let Some(w) = &pc.welcome {
+                    let welcome_to = missed(&pc.added);
+                    st.queue(welcome_to, w.clone(), OutboundKind::Control);
+                }
                 after_commit(&mut st, &pc, &before, &mut events)?;
                 Ok(Some(true))
             }
@@ -839,9 +894,17 @@ impl Messenger {
         if st.closed {
             return Err(CoreError::invalid_state("this device is locked"));
         }
-        // Answered meanwhile (their request arrived, say).
-        if st.data.friend_state(&peer) != FriendState::None {
-            return Ok(contact_view(&st, &peer));
+        // Answered meanwhile: their request arrived while we waited, so this accepts it
+        // (crossed requests make friends); anything else stands.
+        match st.data.friend_state(&peer) {
+            FriendState::None => {}
+            FriendState::RequestReceived => {
+                drop(st);
+                self.accept_friend_request(&peer).await?;
+                let st = self.shared.state.lock().await;
+                return Ok(contact_view(&st, &peer));
+            }
+            _ => return Ok(contact_view(&st, &peer)),
         }
         let devices: Vec<String> = verified
             .iter()
@@ -1064,6 +1127,7 @@ impl Messenger {
         let meta = Body::GroupMeta {
             name,
             set_at_ms: now,
+            by: None,
         };
         st.send_in(&group, devices, meta, OutboundKind::Control)?;
         st.note(&id, "You created the group.".to_owned(), &mut Vec::new());
@@ -1172,7 +1236,10 @@ impl Messenger {
         let mut st = self.shared.state.lock().await;
         let (conv, group) = Self::group_of(&mut st, conversation)?;
         let now = crate::core::now_ms();
-        let set_at_ms = conv.name.as_ref().map_or(now, |n| now.max(n.set_at_ms + 1));
+        let set_at_ms = conv
+            .name
+            .as_ref()
+            .map_or(now, |n| now.max(n.set_at_ms.saturating_add(1)));
         let me = st.my_device.clone();
         st.conversation_mut(&conv.id)?.name = Some(GroupName {
             set_at_ms,
@@ -1186,6 +1253,7 @@ impl Messenger {
             Body::GroupMeta {
                 name: name.clone(),
                 set_at_ms,
+                by: None,
             },
             OutboundKind::Control,
         )?;

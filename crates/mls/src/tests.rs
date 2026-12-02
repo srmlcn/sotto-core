@@ -356,6 +356,79 @@ fn members_leave_but_cannot_remove_others() {
     bob.client.forget(&group).unwrap();
 }
 
+/// `who` proposes leaving; everyone in `others` stores the proposals.
+fn propose_leave(who: &Person, group: &[u8], others: &[&Person]) {
+    for p in who.client.propose_leave(group).unwrap() {
+        for o in others {
+            assert!(matches!(
+                o.client.receive(&p).unwrap(),
+                Received::Proposal { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_leave_and_an_add_share_a_commit_and_the_leavers_last_words_keep_their_name() {
+    let (alice, bob, carol, dave) = (person(), person(), person(), person());
+    let group = group_of(&alice, &[&bob, &carol]);
+    let late = carol.client.encrypt(&group, b"bye all").unwrap();
+    propose_leave(&carol, &group, &[&alice, &bob]);
+    // Alice's add also commits Carol's leave; Dave may take Carol's freed leaf.
+    let c = alice
+        .client
+        .add_members(&group, &[kp_for(&alice, &dave)])
+        .unwrap();
+    let got = deliver(&c, &alice, &[&bob]);
+    let Received::Changed { added, removed, .. } = &got[0] else {
+        panic!()
+    };
+    assert_eq!(added[0].account_key, dave.account);
+    assert_eq!(removed[0].account_key, carol.account);
+    // Carol's message from before she left is still hers, not whoever has her leaf now.
+    let Received::Application {
+        sender, plaintext, ..
+    } = bob.client.receive(&late).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(plaintext, b"bye all");
+    assert_eq!(sender.account_key, carol.account);
+}
+
+#[test]
+fn the_cap_counts_leaves_by_their_real_place_in_the_tree() {
+    let people: Vec<Person> = (0..12).map(|_| person()).collect();
+    let refs: Vec<&Person> = people[1..10].iter().collect();
+    let group = group_of(&people[0], &refs);
+    // people[1] leaves, leaving a hole at leaf 1.
+    let others: Vec<&Person> = people[0..10]
+        .iter()
+        .filter(|p| p.account != people[1].account)
+        .collect();
+    propose_leave(&people[1], &group, &others);
+    let c = people[0].client.commit_pending(&group).unwrap().unwrap();
+    deliver(&c, &people[0], &others[1..]);
+    // people[9] (leaf 9) proposes leaving; two newcomers make ten again.
+    let others: Vec<&Person> = others
+        .into_iter()
+        .filter(|p| p.account != people[9].account)
+        .collect();
+    propose_leave(&people[9], &group, &others);
+    let c = people[0]
+        .client
+        .add_members(
+            &group,
+            &[
+                kp_for(&people[0], &people[10]),
+                kp_for(&people[0], &people[11]),
+            ],
+        )
+        .unwrap();
+    deliver(&c, &people[0], &others[1..]);
+    assert_eq!(accounts(&people[2], &group).len(), 10);
+}
+
 #[test]
 fn a_message_sent_just_before_a_change_still_decrypts() {
     let (alice, bob, carol, dave) = (person(), person(), person(), person());

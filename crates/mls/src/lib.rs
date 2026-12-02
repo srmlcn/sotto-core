@@ -200,13 +200,20 @@ fn credential_for(cert: &DeviceCertificate) -> Credential {
 
 /// The certificate inside a credential, checked against the leaf's signature key.
 pub fn certificate_of(credential: &Credential, signature_key: &[u8]) -> Result<DeviceCertificate> {
+    let cert = certificate_in(credential)?;
+    if !cert.device_key.matches_sec1(signature_key) {
+        return Err(rejected("certificate is for a different key than the leaf"));
+    }
+    Ok(cert)
+}
+
+/// The verified certificate inside a credential. Only for a credential whose leaf key
+/// was already checked against it (every leaf is, when it joins).
+fn certificate_in(credential: &Credential) -> Result<DeviceCertificate> {
     let basic = BasicCredential::try_from(credential.clone()).map_err(rejected)?;
     let cert: DeviceCertificate = serde_json::from_slice(basic.identity())
         .map_err(|_| rejected("credential is not a Sotto device certificate"))?;
     cert.verify().map_err(rejected)?;
-    if !cert.device_key.matches_sec1(signature_key) {
-        return Err(rejected("certificate is for a different key than the leaf"));
-    }
     Ok(cert)
 }
 
@@ -374,19 +381,24 @@ impl Client {
             return Err(rejected("no one to add"));
         }
         let mut g = self.load(&GroupId::from_slice(group))?;
-        let current = self.members_of(&g)?;
+        let current: Vec<(usize, DeviceCertificate)> = g
+            .members()
+            .map(|m| {
+                certificate_of(&m.credential, &m.signature_key).map(|c| (m.index.u32() as usize, c))
+            })
+            .collect::<Result<_>>()?;
         if members.iter().any(|m| {
             current
                 .iter()
-                .any(|c| c.device_key == m.certificate.device_key)
+                .any(|(_, c)| c.device_key == m.certificate.device_key)
         }) {
             return Err(rejected("that device is already in the group"));
         }
-        // Leaves that pending removals take out don't count toward the cap.
+        // Leaves that pending removals take out don't count toward the cap. Removals
+        // name leaf indices, which have gaps once someone has left.
         let leaving = self.pending_removals(&g);
         let staying = current
             .iter()
-            .enumerate()
             .filter(|(i, _)| !leaving.contains(i))
             .map(|(_, c)| c);
         if accounts_of(staying.chain(members.iter().map(|m| &m.certificate))).len() > MAX_ACCOUNTS {
@@ -467,6 +479,18 @@ impl Client {
                 .transpose()
                 .map_err(mls)?,
         }))
+    }
+
+    /// Whether the group has leave proposals this device should commit (someone
+    /// else's, and no commit of ours already pending). They're kept with the group's
+    /// state, so this survives a restart.
+    pub fn has_leaves_to_commit(&self, group: &[u8]) -> bool {
+        self.load(&GroupId::from_slice(group)).is_ok_and(|g| {
+            let removals = self.pending_removals(&g);
+            !removals.is_empty()
+                && !removals.contains(&own_index(&g))
+                && g.pending_commit().is_none()
+        })
     }
 
     /// Whether a commit made here is waiting on the server.
@@ -597,11 +621,12 @@ impl Client {
         let gid = msg.group_id().clone();
         let mut g = self.load(&gid)?;
         let processed = g.process_message(&self.provider, msg).map_err(rejected)?;
+        // The sender as of the message's own epoch: a late message from someone who
+        // has since left (or whose leaf was reused) is still theirs. OpenMLS verified
+        // its signature with that epoch's leaf, whose key was checked against this
+        // certificate when the leaf joined.
         let sender = match processed.sender() {
-            Sender::Member(index) => g
-                .member_at(*index)
-                .ok_or_else(|| rejected("sender is not in the group"))
-                .and_then(|m| certificate_of(&m.credential, &m.signature_key))?,
+            Sender::Member(_) => certificate_in(processed.credential())?,
             _ => return Err(rejected("only members may send")),
         };
         let group = gid.as_slice().to_vec();
@@ -667,6 +692,7 @@ impl Client {
             .collect::<Result<_>>()?;
         let mut added = Vec::new();
         let mut removed = Vec::new();
+        let mut removed_leaves: Vec<u32> = Vec::new();
         for p in staged.queued_proposals() {
             let proposer = match p.sender() {
                 Sender::Member(i) => before
@@ -686,6 +712,7 @@ impl Client {
                 }
                 Proposal::Remove(r) => {
                     removed.push(self.check_own_removal(g, &proposer, r.removed())?);
+                    removed_leaves.push(r.removed().u32());
                 }
                 _ => return Err(rejected("only adds and leaves are allowed")),
             }
@@ -705,10 +732,13 @@ impl Client {
             let ok = after.as_ref().is_ok_and(|after| {
                 accounts_of(after.iter().map(|(_, c)| c)).len() <= MAX_ACCOUNTS
                     && after.iter().all(|(i, c)| {
-                        before
-                            .iter()
-                            .find(|(j, _)| j == i)
-                            .is_none_or(|(_, old)| old.account_key == c.account_key)
+                        // A leaf freed by a removal in this commit may go to someone
+                        // the commit adds.
+                        removed_leaves.contains(i)
+                            || before
+                                .iter()
+                                .find(|(j, _)| j == i)
+                                .is_none_or(|(_, old)| old.account_key == c.account_key)
                     })
             });
             if !ok {

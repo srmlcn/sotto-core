@@ -44,7 +44,9 @@ of theirs; nobody can remove anyone, members only leave.
   and group mates inside MLS. Everything except friend requests goes to
   `POST /v1/sealed` on a separate, unauthenticated QUIC connection, with only the
   recipient device, its token and the ciphertext. Devices whose token isn't known yet
-  wait in the outbox.
+  wait in the outbox; ones the server turns away (stale token, full mailbox) are
+  retried with a backoff. Members a commit didn't reach get it from the outbox, ahead
+  of anything sent in the new epoch.
 - **Receipts** are per account: a message is Delivered once every other account in the
   conversation has sent one back, and Retry resends only to the ones still missing.
 - `crates/core/tests/groups.rs` is the exit test: ten people in one group, an 11th
