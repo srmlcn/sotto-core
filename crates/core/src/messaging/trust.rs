@@ -313,6 +313,23 @@ impl Shared {
         // The log only takes claims from devices it lists; uploading key packages
         // logs this one.
         self.replenish().await?;
+        // Already this account's (say, set from another device, or before a restore):
+        // just remember it.
+        let me_id = self.state.lock().await.me.clone();
+        if let Some((owner, account)) = self.kt_name(&name).await? {
+            if owner.account.account_id() == me_id.as_str() {
+                let mut st = self.state.lock().await;
+                st.data.me.username = Some(name.clone());
+                if st.data.me.known_devices.is_empty() {
+                    st.data.me.known_devices =
+                        account.devices.iter().map(|(_, h)| hash_b64(h)).collect();
+                }
+                st.persist()?;
+                drop(st);
+                self.set_username_cache(Some(name.clone()));
+                return Ok(name);
+            }
+        }
         let since = self.kt_since().await?;
         let (claim, me_key) = {
             let st = self.state.lock().await;

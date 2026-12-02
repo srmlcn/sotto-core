@@ -273,6 +273,13 @@ async fn a_device_you_did_not_add_is_reported() {
     })
     .await;
 
+    // Restoring on a new device: claiming the account's own username just adopts it.
+    thief.set_username(Some("bob".into())).await.unwrap();
+    assert_eq!(
+        thief.profile().await.unwrap().username.as_deref(),
+        Some("bob")
+    );
+
     // Bob's app sees a device he didn't add.
     let mine = check(&bob, "Your account is as you set it").await;
     assert_eq!(mine.result, CheckResult::Fail);
