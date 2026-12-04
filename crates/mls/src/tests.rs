@@ -464,3 +464,30 @@ fn a_dm_refuses_a_second_person_and_is_not_a_group() {
         .create_group(&[kp_for(&alice, &bob), kp_for(&alice, &carol)])
         .is_err());
 }
+
+#[test]
+fn the_next_epoch_key_is_for_the_members_who_stay() {
+    let (alice, bob, carol, dave) = (person(), person(), person(), person());
+    let group = group_of(&alice, &[&bob, &carol]);
+    // Bob leaves; Carol's commit takes him out.
+    propose_leave(&bob, &group, &[&alice, &carol]);
+    let c = carol.client.commit_pending(&group).unwrap().unwrap();
+    let (before, after) = carol.client.epoch_keys(&group).unwrap();
+    assert_eq!((before.len(), after.len()), (32, 32));
+    assert_ne!(before, after);
+    deliver(&c, &carol, &[&alice, &bob]);
+    assert!(!bob.client.is_member(&group));
+    // Alice's next change shows the key Carol's commit announced. Bob never had it:
+    // what he knew is the key from before.
+    let c2 = alice
+        .client
+        .add_members(&group, &[kp_for(&alice, &dave)])
+        .unwrap();
+    let (now, _) = alice.client.epoch_keys(&group).unwrap();
+    assert_eq!(now, after);
+    assert_ne!(now, before);
+    assert!(bob.client.epoch_keys(&group).is_err());
+    alice.client.clear_pending(&c2.group).unwrap();
+    // Without a change of its own waiting, a device has no keys to show.
+    assert!(carol.client.epoch_keys(&group).is_err());
+}

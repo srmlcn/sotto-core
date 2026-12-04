@@ -16,7 +16,9 @@
 //! for each epoch and turns the rest away (HTTP 409); the loser drops its commit and
 //! processes the winner. A commit is applied here only after the server has it, and the
 //! mailbox waits meanwhile (see `Shared::group_turn`), so nothing from the new epoch is
-//! processed before this device is in it.
+//! processed before this device is in it. A commit shows the server the current
+//! epoch's key and the hash of the next one's (`sotto_mls::Client::epoch_keys`), so
+//! only someone in the group now can claim its next epoch: not someone who has left.
 
 use sotto_identity::DeviceCertificate;
 use sotto_mls::{Commit, VerifiedKeyPackage};
@@ -619,7 +621,7 @@ impl Shared {
     /// dropped. `None`: there was none. A network failure leaves it pending. The
     /// caller holds `group_turn`.
     pub(super) async fn push_commit(&self) -> Result<Option<bool>> {
-        let (pc, items) = {
+        let (pc, items, keys) = {
             let st = self.state.lock().await;
             if st.closed {
                 return Ok(None);
@@ -628,7 +630,11 @@ impl Shared {
                 return Ok(None);
             };
             let mut items = Vec::new();
-            for d in &pc.to {
+            // The server orders a commit (and moves the group's epoch key on) only if it
+            // reaches someone. With nobody else left in the group, it goes to the people
+            // being added, who drop it: they join from the Welcome.
+            let commit_to = if pc.to.is_empty() { &pc.added } else { &pc.to };
+            for d in commit_to {
                 if let Some(t) = st.data.token_of(d) {
                     items.push((d.clone(), t, pc.commit.clone()));
                 }
@@ -640,21 +646,41 @@ impl Shared {
                     }
                 }
             }
-            (pc, items)
+            // Shows the server this device is in the group now. Missing only if the
+            // commit was already merged, and then the server has it.
+            let keys = st.mls.epoch_keys(&pc.group).ok();
+            (pc, items, keys)
         };
-        // With no member to send it to, the server can't order it against others.
-        let sent = if pc.to.is_empty() || items.iter().any(|i| i.2 == pc.commit) {
-            self.delivery().send_sealed(&items).await
-        } else {
-            Err(CoreError::invalid_state(
+        let unreachable = || {
+            CoreError::invalid_state(
                 "Sotto can't reach the other members of this group yet. Try again in a moment.",
-            ))
+            )
+        };
+        // With nobody to send it to, the server can't order it against others.
+        let sent = if items.iter().any(|i| i.2 == pc.commit) {
+            let keys = keys
+                .as_ref()
+                .map(|(now, next)| (now.as_slice(), next.as_slice()));
+            self.delivery().send_sealed(&items, keys).await
+        } else {
+            Err(unreachable())
         };
         let mut st = self.state.lock().await;
         if st.closed {
             return Ok(None);
         }
         let mut events = Vec::new();
+        // The server says whether the commit holds its epoch. If not (every token for
+        // it turned away, or every mailbox full), it ordered and queued nothing, so the
+        // commit is dropped like any other that didn't go through.
+        let sent = match sent {
+            Ok((rejected, false)) => {
+                st.data.token_refused(&rejected);
+                Err(unreachable())
+            }
+            Ok((rejected, true)) => Ok(rejected),
+            Err(e) => Err(e),
+        };
         let result = match sent {
             Ok(rejected) => {
                 let before = st.accounts_in(&pc.group);

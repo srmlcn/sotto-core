@@ -165,13 +165,25 @@ mod wire {
         pub payload: String,
     }
     #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct SealedSend {
         pub messages: Vec<SealedOutgoing>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub epoch_key: Option<EpochKey>,
+    }
+    /// A commit's proof that its sender is in the group: the epoch's key, and the
+    /// SHA-256 of the next epoch's. Both base64.
+    #[derive(Serialize)]
+    pub struct EpochKey {
+        pub key: String,
+        pub next: String,
     }
     #[derive(Deserialize)]
     pub struct SealedAccepted {
         #[serde(default)]
         pub rejected: Vec<String>,
+        #[serde(default)]
+        pub committed: bool,
     }
     #[derive(Serialize)]
     pub struct SetToken {
@@ -839,10 +851,18 @@ impl Delivery {
 
     /// Sends payloads sealed: each to one device, with that device's delivery token and
     /// no session. Returns the devices the server didn't reach (wrong token, or a full
-    /// mailbox).
-    pub async fn send_sealed(&self, items: &[(String, Vec<u8>, Vec<u8>)]) -> Result<Vec<String>> {
+    /// mailbox), and, for a send with a commit, whether the commit now holds its epoch.
+    ///
+    /// A send that claims a group's next epoch (a new commit) carries `epoch_key`: the
+    /// current epoch's key and the next one's (see `sotto_mls::Client::epoch_keys`).
+    /// Only the next one's hash leaves the device.
+    pub async fn send_sealed(
+        &self,
+        items: &[(String, Vec<u8>, Vec<u8>)],
+        epoch_key: Option<(&[u8], &[u8])>,
+    ) -> Result<(Vec<String>, bool)> {
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let body = wire::SealedSend {
             messages: items
@@ -853,6 +873,10 @@ impl Delivery {
                     payload: STANDARD.encode(payload),
                 })
                 .collect(),
+            epoch_key: epoch_key.map(|(now, next)| wire::EpochKey {
+                key: STANDARD.encode(now),
+                next: STANDARD.encode(Sha256::digest(next)),
+            }),
         };
         let resp = self
             .roundtrip_on(
@@ -872,7 +896,7 @@ impl Delivery {
             )));
         }
         let a: wire::SealedAccepted = Self::decode(resp)?;
-        Ok(a.rejected)
+        Ok((a.rejected, a.committed))
     }
 
     /// Fetches this device's mail, waiting up to `wait` for something to arrive.

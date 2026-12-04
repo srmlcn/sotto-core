@@ -37,8 +37,12 @@ of theirs; nobody can remove anyone, members only leave.
   Welcome to come from a friend.
 - **One change per epoch.** Commits go out together with any Welcome; the server takes
   the first commit for each group epoch and answers later ones with 409. The loser
-  drops its pending commit and is told to try again once it has caught up. A pending commit is saved in the
-  local database, so a crash mid-send resumes on the next start.
+  drops its pending commit and is told to try again once it has caught up. A pending
+  commit is saved in the local database, so a crash mid-send resumes on the next start.
+  Each commit also shows the server the current epoch's key (an MLS exporter secret)
+  and the hash of the next one's, and the server takes only a commit with the key it
+  expects. Someone who has left never learns the new keys, so although they still hold
+  delivery tokens they can't change or stall the group.
 - **Sealed sender.** Each device makes a random delivery token, registers only its
   SHA-256 with the server (`PUT /v1/mailbox/token`), and shares the token with friends
   and group mates inside MLS. Everything except friend requests goes to
