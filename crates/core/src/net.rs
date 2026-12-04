@@ -182,6 +182,8 @@ mod wire {
     pub struct SealedAccepted {
         #[serde(default)]
         pub rejected: Vec<String>,
+        #[serde(default)]
+        pub committed: bool,
     }
     #[derive(Serialize)]
     pub struct SetToken {
@@ -849,7 +851,7 @@ impl Delivery {
 
     /// Sends payloads sealed: each to one device, with that device's delivery token and
     /// no session. Returns the devices the server didn't reach (wrong token, or a full
-    /// mailbox).
+    /// mailbox), and, for a send with a commit, whether the commit now holds its epoch.
     ///
     /// A send that claims a group's next epoch (a new commit) carries `epoch_key`: the
     /// current epoch's key and the next one's (see `sotto_mls::Client::epoch_keys`).
@@ -858,9 +860,9 @@ impl Delivery {
         &self,
         items: &[(String, Vec<u8>, Vec<u8>)],
         epoch_key: Option<(&[u8], &[u8])>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, bool)> {
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let body = wire::SealedSend {
             messages: items
@@ -894,7 +896,7 @@ impl Delivery {
             )));
         }
         let a: wire::SealedAccepted = Self::decode(resp)?;
-        Ok(a.rejected)
+        Ok((a.rejected, a.committed))
     }
 
     /// Fetches this device's mail, waiting up to `wait` for something to arrive.

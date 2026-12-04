@@ -670,19 +670,16 @@ impl Shared {
             return Ok(None);
         }
         let mut events = Vec::new();
-        // Every token for the commit was turned away: the server ordered nothing and
-        // queued nothing, so the commit is dropped like any other that didn't go through.
+        // The server says whether the commit holds its epoch. If not (every token for
+        // it turned away, or every mailbox full), it ordered and queued nothing, so the
+        // commit is dropped like any other that didn't go through.
         let sent = match sent {
-            Ok(rejected)
-                if items
-                    .iter()
-                    .filter(|i| i.2 == pc.commit)
-                    .all(|i| rejected.contains(&i.0)) =>
-            {
+            Ok((rejected, false)) => {
                 st.data.token_refused(&rejected);
                 Err(unreachable())
             }
-            other => other,
+            Ok((rejected, true)) => Ok(rejected),
+            Err(e) => Err(e),
         };
         let result = match sent {
             Ok(rejected) => {
