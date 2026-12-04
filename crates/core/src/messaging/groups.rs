@@ -630,7 +630,11 @@ impl Shared {
                 return Ok(None);
             };
             let mut items = Vec::new();
-            for d in &pc.to {
+            // The server orders a commit (and moves the group's epoch key on) only if it
+            // reaches someone. With nobody else left in the group, it goes to the people
+            // being added, who drop it: they join from the Welcome.
+            let commit_to = if pc.to.is_empty() { &pc.added } else { &pc.to };
+            for d in commit_to {
                 if let Some(t) = st.data.token_of(d) {
                     items.push((d.clone(), t, pc.commit.clone()));
                 }
@@ -647,22 +651,39 @@ impl Shared {
             let keys = st.mls.epoch_keys(&pc.group).ok();
             (pc, items, keys)
         };
-        // With no member to send it to, the server can't order it against others.
-        let sent = if pc.to.is_empty() || items.iter().any(|i| i.2 == pc.commit) {
+        let unreachable = || {
+            CoreError::invalid_state(
+                "Sotto can't reach the other members of this group yet. Try again in a moment.",
+            )
+        };
+        // With nobody to send it to, the server can't order it against others.
+        let sent = if items.iter().any(|i| i.2 == pc.commit) {
             let keys = keys
                 .as_ref()
                 .map(|(now, next)| (now.as_slice(), next.as_slice()));
             self.delivery().send_sealed(&items, keys).await
         } else {
-            Err(CoreError::invalid_state(
-                "Sotto can't reach the other members of this group yet. Try again in a moment.",
-            ))
+            Err(unreachable())
         };
         let mut st = self.state.lock().await;
         if st.closed {
             return Ok(None);
         }
         let mut events = Vec::new();
+        // Every token for the commit was turned away: the server ordered nothing and
+        // queued nothing, so the commit is dropped like any other that didn't go through.
+        let sent = match sent {
+            Ok(rejected)
+                if items
+                    .iter()
+                    .filter(|i| i.2 == pc.commit)
+                    .all(|i| rejected.contains(&i.0)) =>
+            {
+                st.data.token_refused(&rejected);
+                Err(unreachable())
+            }
+            other => other,
+        };
         let result = match sent {
             Ok(rejected) => {
                 let before = st.accounts_in(&pc.group);

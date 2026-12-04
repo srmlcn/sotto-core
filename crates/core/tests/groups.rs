@@ -365,3 +365,68 @@ async fn friend_requests_stop_at_the_daily_limit() {
         FriendState::None
     );
 }
+
+/// Someone left alone in a group can still add people, one after another: each
+/// commit reaches the server (it goes to the newcomers), so the group's epoch key
+/// keeps up and the next change isn't turned away.
+#[tokio::test]
+async fn alone_in_a_group_you_can_still_add_people() {
+    let server = Server::start().await;
+    let alice = person(&server, "alice").await;
+    let bob = person(&server, "bob").await;
+    let carol = person(&server, "carol").await;
+    let dave = person(&server, "dave").await;
+    for p in [&bob, &carol, &dave] {
+        befriend(&alice, p).await;
+    }
+    let group = alice
+        .core
+        .create_group("Two".into(), vec![bob.account.clone()])
+        .await
+        .unwrap();
+    eventually("bob joins", || async {
+        conv_title(&bob, &group.id).await.is_some()
+    })
+    .await;
+    bob.core.leave_group(group.id.clone()).await.unwrap();
+    eventually("alice commits bob's leave", || async {
+        alice
+            .core
+            .group_members(group.id.clone())
+            .await
+            .unwrap()
+            .len()
+            == 1
+    })
+    .await;
+    alice
+        .core
+        .add_member(group.id.clone(), carol.account.clone())
+        .await
+        .unwrap();
+    alice
+        .core
+        .add_member(group.id.clone(), dave.account.clone())
+        .await
+        .unwrap();
+    for p in [&carol, &dave] {
+        eventually("both join", || async {
+            p.core
+                .group_members(group.id.clone())
+                .await
+                .is_ok_and(|m| m.len() == 3)
+        })
+        .await;
+    }
+    alice
+        .core
+        .send_text(group.id.clone(), "hi both".into())
+        .await
+        .unwrap();
+    for p in [&carol, &dave] {
+        eventually("the message arrives", || async {
+            has_text(p, &group.id, "hi both").await
+        })
+        .await;
+    }
+}
