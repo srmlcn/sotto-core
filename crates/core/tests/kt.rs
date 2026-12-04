@@ -76,23 +76,22 @@ async fn people_find_each_other_by_username() {
     ));
     assert!(alice.core.set_username(None).await.is_err());
 
-    // A username is required before starting a DM.
+    // A username is required before sending a friend request.
     let nameless = person_without_username(&server).await;
     assert!(matches!(
-        nameless.core.start_dm(bob.account.clone()).await,
+        nameless.core.send_friend_request(bob.account.clone()).await,
         Err(CoreError::InvalidState { .. })
     ));
 
     // DMs are titled by username on both sides.
-    let conv = alice.core.start_dm(found.account).await.unwrap();
+    assert_eq!(found.account, bob.account);
+    let conv = befriend(&alice, &bob).await;
     assert_eq!(conv.title, "bob");
     eventually("Bob sees Alice's DM, titled by her username", || async {
         bob.core
-            .conversations()
+            .start_dm(alice.account.clone())
             .await
-            .unwrap()
-            .first()
-            .is_some_and(|c| c.title == "alice")
+            .is_ok_and(|c| c.title == "alice")
     })
     .await;
 
@@ -111,7 +110,15 @@ async fn people_find_each_other_by_username() {
     for c in alice.core.trust_checks().await.unwrap() {
         assert_eq!(c.result, CheckResult::Pass, "{c:?}");
     }
-    assert_eq!(alice.core.conversations().await.unwrap()[0].title, "robert");
+    assert_eq!(
+        alice
+            .core
+            .start_dm(bob.account.clone())
+            .await
+            .unwrap()
+            .title,
+        "robert"
+    );
     assert!(system_notes(&alice.core, &conv.id)
         .await
         .contains(&"@bob is now @robert.".to_owned()));
@@ -137,7 +144,7 @@ async fn a_server_that_swaps_bobs_key_is_caught() {
     let alice = person(&server, "alice").await;
     let bob = person(&server, "bob").await;
     let mallory = person(&server, "mallory").await;
-    let conv = alice.core.start_dm(bob.account.clone()).await.unwrap();
+    let conv = befriend(&alice, &bob).await;
     let mut alice_events = alice.core.subscribe();
     let mut bob_events = bob.core.subscribe();
 
@@ -247,7 +254,7 @@ async fn a_device_you_did_not_add_is_reported() {
     bob.confirm_recovery_phrase(answers).await.unwrap();
     bob.set_server_url(server.url.clone()).await.unwrap();
     bob.set_username(Some("bob".into())).await.unwrap();
-    let conv = alice.core.start_dm(new.account.clone()).await.unwrap();
+    let conv = befriend_cores(&alice.core, &alice.account, &bob, &new.account).await;
     for c in bob.trust_checks().await.unwrap() {
         assert_eq!(c.result, CheckResult::Pass, "{c:?}");
     }
@@ -341,7 +348,7 @@ async fn a_rewritten_log_is_caught() {
     let server = Server::start().await;
     let alice = person(&server, "alice").await;
     let bob = person(&server, "bob").await;
-    let conv = alice.core.start_dm(bob.account.clone()).await.unwrap();
+    let conv = befriend(&alice, &bob).await;
     let head_before = server.service.kt().head().clone();
     assert!(check(&alice.core, "Key log only grows").await.result == CheckResult::Pass);
     let mut events = alice.core.subscribe();

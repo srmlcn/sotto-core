@@ -33,7 +33,6 @@ async fn every_stub_call_reports_its_feature() {
     let c = core();
     let s = &mut HashSet::new();
     let conv = || ConversationId::new("c1");
-    let acct = || AccountId::new("a1");
     let chan = || ChannelId::new("ch1");
     let comm = || CommunityId::new("co1");
 
@@ -71,12 +70,6 @@ async fn every_stub_call_reports_its_feature() {
         F::DisappearingMessages,
         s,
     );
-
-    expect_stub(c.create_group("g".into(), vec![acct()]).await, F::Groups, s);
-    expect_stub(c.group_members(conv()).await, F::Groups, s);
-    expect_stub(c.add_member(conv(), acct()).await, F::Groups, s);
-    expect_stub(c.remove_member(conv(), acct()).await, F::Groups, s);
-    expect_stub(c.leave_group(conv()).await, F::Groups, s);
 
     expect_stub(c.communities().await, F::Communities, s);
     expect_stub(c.create_community("x".into()).await, F::Communities, s);
@@ -178,7 +171,7 @@ fn registry_is_consistent() {
     }
     assert_eq!(core().features().len(), Feature::ALL.len());
 
-    // Milestones 1 to 4 deliver exactly these.
+    // Milestones 1 to 5 deliver exactly these.
     let working: Vec<_> = Feature::ALL
         .iter()
         .filter(|f| f.info().status >= FeatureStatus::Working)
@@ -192,6 +185,9 @@ fn registry_is_consistent() {
             &Feature::LocalStorage,
             &Feature::DirectMessages,
             &Feature::KeyTransparency,
+            &Feature::Groups,
+            &Feature::SealedSender,
+            &Feature::OfflineQueue,
             &Feature::SelfHosting,
         ]
     );

@@ -8,11 +8,53 @@ This repo holds the `sotto-core` facade: the single async API that every Sotto U
 through uniffi later). All cryptography lives in client crates behind it; the
 [server](https://github.com/srmlcn/sotto-server) never gets keys.
 
-## Status: milestone 4 (key transparency + usernames)
+## Status: milestone 5 (friends, groups, sealed sender)
 
-Identity, direct messages, key transparency and usernames are real. Everything else still exists with its final
-signature and returns `CoreError::NotImplemented { feature, featureName, operation, milestone }`,
-which UIs show as an alert, so every gap stays visible.
+Identity, direct messages, key transparency, usernames, friends and groups are real.
+Everything else still exists with its final signature and returns
+`CoreError::NotImplemented { feature, featureName, operation, milestone }`, which UIs
+show as an alert, so every gap stays visible.
+
+### Friends, groups and sealed sender, in short
+
+Spencer's rules (2026-12-02): friend requests only, so only friends can message each
+other; groups hold at most 10 accounts; anyone in a group can rename it or add a friend
+of theirs; nobody can remove anyone, members only leave.
+
+- **Friend requests.** `send_friend_request(username)` creates the DM group and sends
+  its Welcome plus this device's delivery token to `POST /v1/requests`, signed in, so
+  the server can limit them (20 a day per sending device, 50 a day per recipient; over
+  that is `CoreError::InvalidState`). Requests carry no text. `accept_friend_request`
+  answers inside the DM; `decline_friend_request` forgets it and tells nobody. Two
+  people who request each other become friends. `start_dm` and incoming texts need
+  `FriendState::Friends`.
+- **Groups** (`crates/mls`). Group IDs start with `sotto/group/v1:`; any other group is
+  a DM and refuses membership changes. Every commit is checked before it's applied:
+  only Add proposals (whose certificates must verify) and Remove proposals for the
+  proposer's own account, at most 10 accounts afterwards, no leaf changing account. A
+  commit that fails a check after merging is rolled back from a snapshot. Leaving is a
+  proposal to remove all of my devices, which another member commits. Joining needs the
+  Welcome to come from a friend.
+- **One change per epoch.** Commits go out together with any Welcome; the server takes
+  the first commit for each group epoch and answers later ones with 409. The loser
+  drops its pending commit and is told to try again once it has caught up. A pending commit is saved in the
+  local database, so a crash mid-send resumes on the next start.
+- **Sealed sender.** Each device makes a random delivery token, registers only its
+  SHA-256 with the server (`PUT /v1/mailbox/token`), and shares the token with friends
+  and group mates inside MLS. Everything except friend requests goes to
+  `POST /v1/sealed` on a separate, unauthenticated QUIC connection, with only the
+  recipient device, its token and the ciphertext. Devices whose token isn't known yet
+  wait in the outbox; ones the server turns away (stale token, full mailbox) are
+  retried with a backoff. Members a commit didn't reach get it from the outbox, ahead
+  of anything sent in the new epoch.
+- **Receipts** are per account: a message is Delivered once every other account in the
+  conversation has sent one back, and Retry resends only to the ones still missing.
+- `crates/core/tests/groups.rs` is the exit test: ten people in one group, an 11th
+  refused, people offline during changes catching up in order, and a server whose
+  queue and counters never name a sender.
+
+Not yet: hiding the size and timing of traffic, and server-side persistence (queues
+live in memory).
 
 ### Key transparency and usernames, in short
 

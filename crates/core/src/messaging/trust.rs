@@ -68,7 +68,30 @@ impl State {
             delivery: None,
         };
         self.data.messages.push(message.clone());
-        events.push(CoreEvent::MessageReceived { message });
+        events.push(CoreEvent::MessageReceived {
+            message: self.render(message),
+        });
+    }
+
+    /// A message as the UI sees it: account mentions in system notes become names.
+    pub(super) fn render(&self, mut m: Message) -> Message {
+        if let MessageBody::System { text } = &mut m.body {
+            if text.contains(super::groups::MENTION) {
+                let parts: Vec<&str> = text.split(super::groups::MENTION).collect();
+                *text = parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        if i % 2 == 1 {
+                            self.display(&AccountId::new(*p))
+                        } else {
+                            (*p).to_owned()
+                        }
+                    })
+                    .collect();
+            }
+        }
+        m
     }
 
     /// Records a trust warning once: a [`CoreEvent::TrustWarning`], and a system
@@ -106,7 +129,7 @@ impl State {
         events.push(CoreEvent::TrustWarning { text });
     }
 
-    fn display(&self, account: &AccountId) -> String {
+    pub(super) fn display(&self, account: &AccountId) -> String {
         display_name(
             account,
             self.data
@@ -389,6 +412,7 @@ impl Shared {
             username: Some(name),
             verified: stored.as_ref().is_some_and(|c| c.verified),
             kt_ok: true,
+            friend: stored.as_ref().map_or(FriendState::None, |c| c.friend),
         })
     }
 
@@ -593,10 +617,18 @@ impl Shared {
                     devices: hashes.clone(),
                     verified: false,
                     kt_ok: true,
+                    friend: FriendState::None,
                 }),
                 Some(c) => {
+                    // A contact made before its first check (a friend request that just
+                    // arrived) has nothing to compare against yet.
+                    let first = c.devices.is_empty();
                     let gone = c.devices.iter().any(|d| !hashes.contains(d));
-                    let added = hashes.iter().filter(|h| !c.devices.contains(h)).count();
+                    let added = if first {
+                        0
+                    } else {
+                        hashes.iter().filter(|h| !c.devices.contains(h)).count()
+                    };
                     if gone {
                         let text = format!(
                             "A device {who_before} had is missing from the key log. The log should only ever grow."
@@ -613,7 +645,7 @@ impl Shared {
                         };
                         st.note(&conv, text, &mut events);
                     }
-                    if c.username != acct.username {
+                    if c.username != acct.username && !first {
                         if let Some(new) = &acct.username {
                             st.note(&conv, format!("{who_before} is now @{new}."), &mut events);
                         }
@@ -657,6 +689,7 @@ impl Shared {
     /// one the key log lists for them. Warns (and marks the contact) if not.
     pub(super) async fn check_members(
         &self,
+        conv: &ConversationId,
         account: &AccountId,
         devices: &[sotto_identity::DeviceCertificate],
     ) -> Result<()> {
@@ -676,21 +709,20 @@ impl Shared {
         if unlogged == 0 {
             return Ok(());
         }
-        let conv = dm_id(account);
         let mut st = self.state.lock().await;
         if st.closed {
             return Ok(());
         }
         let who = st.display(account);
         let text = format!(
-            "{who} started this conversation with a device that isn't in the key log. Your messages here also reach that device."
+            "{who} is in this conversation with a device that isn't in the key log. Your messages here also reach that device."
         );
         let mut events = Vec::new();
-        st.warn(text, Some(&conv), &mut events);
+        st.warn(text, Some(conv), &mut events);
         if let Some(s) = st.data.contacts.iter_mut().find(|x| &x.account == account) {
             s.kt_ok = false;
         }
-        events.push(CoreEvent::ConversationChanged { id: conv });
+        events.push(CoreEvent::ConversationChanged { id: conv.clone() });
         self.commit(st, events).await
     }
 
@@ -700,9 +732,10 @@ impl Shared {
         let contacts: Vec<AccountId> = {
             let st = self.state.lock().await;
             st.data
-                .conversations
+                .contacts
                 .iter()
-                .map(|c| c.peer.clone())
+                .map(|c| c.account.clone())
+                .filter(|a| a != &st.me)
                 .collect()
         };
         for c in contacts {
@@ -953,20 +986,20 @@ impl Shared {
         out
     }
 
-    /// People this device has DMs with.
+    /// Everyone this device knows: friends, friend requests both ways, and people met
+    /// in groups.
     pub(super) async fn contacts(&self) -> Vec<Contact> {
         let st = self.state.lock().await;
         st.data
-            .conversations
+            .contacts
             .iter()
-            .map(|c| {
-                let s = st.data.contact(&c.peer);
-                Contact {
-                    account: c.peer.clone(),
-                    username: s.and_then(|s| s.username.clone()),
-                    verified: s.is_some_and(|s| s.verified),
-                    kt_ok: s.is_some_and(|s| s.kt_ok),
-                }
+            .filter(|c| c.account != st.me)
+            .map(|s| Contact {
+                account: s.account.clone(),
+                username: s.username.clone(),
+                verified: s.verified,
+                kt_ok: s.kt_ok,
+                friend: s.friend,
             })
             .collect()
     }

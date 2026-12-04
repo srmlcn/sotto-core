@@ -17,6 +17,13 @@
 //!    on, like SSH.
 //!
 //! Anything else is refused.
+//!
+//! **Sealed sender** (milestone 5). Signing in tells the server which device it's
+//! talking to, so the signed-in connection is used only for this device's own business:
+//! its mailbox, its key packages, key log lookups, and friend requests (rate-limited,
+//! so they need a sender). Everything sent *to* a conversation goes over a second QUIC
+//! connection that never signs in, and carries each recipient's delivery token instead:
+//! the server sees where a message goes, not who sent it.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -67,6 +74,22 @@ const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// Prefix of errors where the server understood the request and said no, so sending
 /// the same thing again won't help.
 const REFUSED: &str = "server refused: ";
+
+/// Prefix of errors where another member's change to a group reached the server first.
+const CONFLICT: &str = "group changed: ";
+
+/// Prefix of errors where a limit was hit; the same request may work later.
+const LIMITED: &str = "limit reached: ";
+
+/// True if another member's commit for the same epoch won (HTTP 409).
+pub fn is_conflict(e: &CoreError) -> bool {
+    matches!(e, CoreError::Network { message } if message.starts_with(CONFLICT))
+}
+
+/// True if a rate limit refused the request (HTTP 429).
+pub fn is_rate_limited(e: &CoreError) -> bool {
+    matches!(e, CoreError::Network { message } if message.starts_with(LIMITED))
+}
 
 /// True if the server turned the request down for good (as opposed to being
 /// unreachable or failing).
@@ -134,6 +157,25 @@ mod wire {
     #[derive(Serialize)]
     pub struct Send {
         pub messages: Vec<Outgoing>,
+    }
+    #[derive(Serialize)]
+    pub struct SealedOutgoing {
+        pub to: String,
+        pub token: String,
+        pub payload: String,
+    }
+    #[derive(Serialize)]
+    pub struct SealedSend {
+        pub messages: Vec<SealedOutgoing>,
+    }
+    #[derive(Deserialize)]
+    pub struct SealedAccepted {
+        #[serde(default)]
+        pub rejected: Vec<String>,
+    }
+    #[derive(Serialize)]
+    pub struct SetToken {
+        pub verifier: String,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -389,6 +431,13 @@ impl ServerCertVerifier for ServerTrust {
     }
 }
 
+/// Which of the two connections a request goes on.
+#[derive(Debug, Clone, Copy)]
+enum Conn {
+    SignedIn,
+    Sealed,
+}
+
 /// Talks to one delivery server as this device, over one QUIC connection that it
 /// reopens as needed. Signs in lazily and again whenever the session expires.
 #[derive(Debug)]
@@ -397,6 +446,9 @@ pub struct Delivery {
     trust: Arc<ServerTrust>,
     client_config: quinn::ClientConfig,
     conn: Mutex<Option<(quinn::Endpoint, quinn::Connection)>>,
+    /// The connection for sealed sends. Never signed in, and on its own endpoint (its
+    /// own UDP port), so the server can't tie it to the signed-in one by connection.
+    sealed: Mutex<Option<(quinn::Endpoint, quinn::Connection)>>,
     device_key: DeviceKey,
     certificate: DeviceCertificate,
     token: Mutex<Option<String>>,
@@ -465,6 +517,7 @@ impl Delivery {
             trust,
             client_config,
             conn: Mutex::new(None),
+            sealed: Mutex::new(None),
             device_key,
             certificate,
             token: Mutex::new(None),
@@ -516,9 +569,16 @@ impl Delivery {
             .ok_or_else(|| CoreError::network("can't find the server"))
     }
 
+    fn slot(&self, which: Conn) -> &Mutex<Option<(quinn::Endpoint, quinn::Connection)>> {
+        match which {
+            Conn::SignedIn => &self.conn,
+            Conn::Sealed => &self.sealed,
+        }
+    }
+
     /// The open connection, or a new one.
-    async fn connection(&self) -> Result<quinn::Connection> {
-        let mut slot = self.conn.lock().await;
+    async fn connection(&self, which: Conn) -> Result<quinn::Connection> {
+        let mut slot = self.slot(which).lock().await;
         if let Some((_, c)) = slot.as_ref() {
             if c.close_reason().is_none() {
                 return Ok(c.clone());
@@ -552,13 +612,23 @@ impl Delivery {
         Ok(conn)
     }
 
-    /// Sends one request on its own stream and reads the answer.
+    /// Sends one request on its own stream of the signed-in connection.
     async fn roundtrip(
         &self,
         req: &wire::Request<'_>,
         timeout: Duration,
     ) -> Result<wire::Response> {
-        let conn = self.connection().await?;
+        self.roundtrip_on(Conn::SignedIn, req, timeout).await
+    }
+
+    /// Sends one request on its own stream and reads the answer.
+    async fn roundtrip_on(
+        &self,
+        which: Conn,
+        req: &wire::Request<'_>,
+        timeout: Duration,
+    ) -> Result<wire::Response> {
+        let conn = self.connection(which).await?;
         let bytes = serde_json::to_vec(req).map_err(net_err)?;
         let exchange = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(net_err)?;
@@ -576,14 +646,14 @@ impl Delivery {
             if !message.contains("malformed") {
                 // The connection may be dead without knowing it yet (the server went
                 // away without closing it). Start fresh next time.
-                self.forget(&conn).await;
+                self.forget(which, &conn).await;
             }
         }
         result
     }
 
-    async fn forget(&self, conn: &quinn::Connection) {
-        let mut slot = self.conn.lock().await;
+    async fn forget(&self, which: Conn, conn: &quinn::Connection) {
+        let mut slot = self.slot(which).lock().await;
         if slot
             .as_ref()
             .is_some_and(|(_, c)| c.stable_id() == conn.stable_id())
@@ -601,7 +671,9 @@ impl Delivery {
         let msg = serde_json::from_value::<wire::Error>(resp.body)
             .map(|e| e.error)
             .unwrap_or_else(|_| format!("status {}", resp.status));
-        if (400..500).contains(&resp.status) && resp.status != 408 && resp.status != 429 {
+        if resp.status == 429 {
+            Err(CoreError::network(format!("{LIMITED}{msg}")))
+        } else if (400..500).contains(&resp.status) && resp.status != 408 {
             Err(CoreError::network(format!("{REFUSED}{msg}")))
         } else {
             Err(CoreError::network(format!("server error: {msg}")))
@@ -729,25 +801,78 @@ impl Delivery {
             .collect())
     }
 
-    /// Queues `payload` in each listed device's mailbox.
-    pub async fn send(&self, to_devices: &[String], payload: &[u8]) -> Result<()> {
-        if to_devices.is_empty() {
+    /// Sets this device's delivery-token verifier (the SHA-256 of `token`), which sealed
+    /// senders must match.
+    pub async fn set_token(&self, token: &[u8]) -> Result<()> {
+        let body = wire::SetToken {
+            verifier: STANDARD.encode(Sha256::digest(token)),
+        };
+        let _: wire::Ignored = self
+            .call("PUT", "/v1/mailbox/token", Some(&body), REQUEST_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// Sends a friend request: `payloads`, in order, to each listed device. Signed in
+    /// and rate-limited by the server.
+    pub async fn send_request(&self, to_devices: &[String], payloads: &[Vec<u8>]) -> Result<()> {
+        if to_devices.is_empty() || payloads.is_empty() {
             return Ok(());
         }
-        let encoded = STANDARD.encode(payload);
+        let encoded: Vec<String> = payloads.iter().map(|p| STANDARD.encode(p)).collect();
         let body = wire::Send {
             messages: to_devices
                 .iter()
-                .map(|d| wire::Outgoing {
-                    to: d.clone(),
-                    payload: encoded.clone(),
+                .flat_map(|d| {
+                    encoded.iter().map(|p| wire::Outgoing {
+                        to: d.clone(),
+                        payload: p.clone(),
+                    })
                 })
                 .collect(),
         };
         let _: wire::Ignored = self
-            .call("POST", "/v1/messages", Some(&body), REQUEST_TIMEOUT)
+            .call("POST", "/v1/requests", Some(&body), REQUEST_TIMEOUT)
             .await?;
         Ok(())
+    }
+
+    /// Sends payloads sealed: each to one device, with that device's delivery token and
+    /// no session. Returns the devices the server didn't reach (wrong token, or a full
+    /// mailbox).
+    pub async fn send_sealed(&self, items: &[(String, Vec<u8>, Vec<u8>)]) -> Result<Vec<String>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = wire::SealedSend {
+            messages: items
+                .iter()
+                .map(|(to, token, payload)| wire::SealedOutgoing {
+                    to: to.clone(),
+                    token: STANDARD.encode(token),
+                    payload: STANDARD.encode(payload),
+                })
+                .collect(),
+        };
+        let resp = self
+            .roundtrip_on(
+                Conn::Sealed,
+                &wire::Request {
+                    method: "POST",
+                    path: "/v1/sealed",
+                    token: None,
+                    body: Some(serde_json::to_value(&body).map_err(net_err)?),
+                },
+                REQUEST_TIMEOUT,
+            )
+            .await?;
+        if resp.status == 409 {
+            return Err(CoreError::network(format!(
+                "{CONFLICT}another change to this group came first"
+            )));
+        }
+        let a: wire::SealedAccepted = Self::decode(resp)?;
+        Ok(a.rejected)
     }
 
     /// Fetches this device's mail, waiting up to `wait` for something to arrive.

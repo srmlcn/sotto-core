@@ -36,12 +36,25 @@ impl Server {
         .await
     }
 
+    pub async fn start_with(config: Config) -> Self {
+        Self::start_full(
+            "127.0.0.1:0".parse().unwrap(),
+            Identity::generate().unwrap(),
+            config,
+        )
+        .await
+    }
+
     pub async fn start_on(addr: std::net::SocketAddr, id: Identity) -> Self {
+        Self::start_full(addr, id, Config::default()).await
+    }
+
+    async fn start_full(addr: std::net::SocketAddr, id: Identity, config: Config) -> Self {
         let kt_key = KtSigningKey::from_bytes(&rand_seed());
         let service = Service::with_log(
             Config {
                 debug_view: true,
-                ..Config::default()
+                ..config
             },
             KtLog::in_memory(kt_key.clone()),
         );
@@ -221,6 +234,53 @@ pub async fn system_notes(core: &Core, conv: &ConversationId) -> Vec<String> {
         .into_iter()
         .filter_map(|m| match m.body {
             MessageBody::System { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Makes `a` and `b` friends: `a` asks, `b` accepts. Returns `a`'s DM with `b`.
+pub async fn befriend(a: &Person, b: &Person) -> ConversationSummary {
+    befriend_cores(&a.core, &a.account, &b.core, &b.account).await
+}
+
+pub async fn befriend_cores(
+    a: &Core,
+    a_account: &AccountId,
+    b: &Core,
+    b_account: &AccountId,
+) -> ConversationSummary {
+    let c = a.send_friend_request(b_account.clone()).await.unwrap();
+    assert_eq!(c.friend, FriendState::RequestSent);
+    eventually("the friend request arrives", || async {
+        friend_state(b, a_account).await == FriendState::RequestReceived
+    })
+    .await;
+    b.accept_friend_request(a_account.clone()).await.unwrap();
+    eventually("the accept arrives", || async {
+        friend_state(a, b_account).await == FriendState::Friends
+    })
+    .await;
+    a.start_dm(b_account.clone()).await.unwrap()
+}
+
+pub async fn friend_state(core: &Core, account: &AccountId) -> FriendState {
+    core.contacts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| &c.account == account)
+        .map_or(FriendState::None, |c| c.friend)
+}
+
+/// The text messages in a conversation (system notes left out), oldest first.
+pub async fn just_texts(core: &Core, conv: &ConversationId) -> Vec<(Option<AccountId>, String)> {
+    core.messages(conv.clone(), None, 500)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| match m.body {
+            MessageBody::Text { text } => Some((m.sender, text)),
             _ => None,
         })
         .collect()
