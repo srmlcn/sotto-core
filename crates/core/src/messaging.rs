@@ -962,7 +962,7 @@ impl Shared {
                     .collect();
                 // Devices the server turned away (a stale token, or a full mailbox)
                 // keep the item; their token rests for a while (see `token_refused`).
-                match delivery.send_sealed(&items).await {
+                match delivery.send_sealed(&items, None).await {
                     Ok(rejected) => {
                         let reached: Vec<String> = ready
                             .into_iter()

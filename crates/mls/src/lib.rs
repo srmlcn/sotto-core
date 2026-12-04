@@ -88,6 +88,9 @@ fn rejected(e: impl std::fmt::Display) -> Error {
     Error::Rejected(e.to_string())
 }
 
+/// MLS exporter label for [`Client::epoch_keys`].
+const EPOCH_KEY_LABEL: &str = "sotto/epoch-key/v1";
+
 /// OpenMLS needs crypto, randomness and storage from one provider.
 #[derive(Default)]
 struct Provider {
@@ -497,6 +500,25 @@ impl Client {
     pub fn has_pending_commit(&self, group: &[u8]) -> bool {
         self.load(&GroupId::from_slice(group))
             .is_ok_and(|g| g.pending_commit().is_some())
+    }
+
+    /// The keys of the epoch this device's pending commit moves the group from and to:
+    /// secrets only members of each epoch can derive. The delivery server holds the
+    /// hash of the current one and lets only a commit that shows it claim the group's
+    /// next epoch, so someone who has left can't change or stall the group.
+    pub fn epoch_keys(&self, group: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let g = self.load(&GroupId::from_slice(group))?;
+        let staged = g
+            .pending_commit()
+            .ok_or_else(|| rejected("no change of this device's is waiting"))?;
+        let crypto = self.provider.crypto();
+        let now = g
+            .export_secret(crypto, EPOCH_KEY_LABEL, &[], 32)
+            .map_err(mls)?;
+        let next = staged
+            .export_secret(crypto, EPOCH_KEY_LABEL, &[], 32)
+            .map_err(mls)?;
+        Ok((now, next))
     }
 
     /// Applies this device's pending commit once the server has taken it.

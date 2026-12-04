@@ -16,7 +16,9 @@
 //! for each epoch and turns the rest away (HTTP 409); the loser drops its commit and
 //! processes the winner. A commit is applied here only after the server has it, and the
 //! mailbox waits meanwhile (see `Shared::group_turn`), so nothing from the new epoch is
-//! processed before this device is in it.
+//! processed before this device is in it. A commit shows the server the current
+//! epoch's key and the hash of the next one's (`sotto_mls::Client::epoch_keys`), so
+//! only someone in the group now can claim its next epoch: not someone who has left.
 
 use sotto_identity::DeviceCertificate;
 use sotto_mls::{Commit, VerifiedKeyPackage};
@@ -619,7 +621,7 @@ impl Shared {
     /// dropped. `None`: there was none. A network failure leaves it pending. The
     /// caller holds `group_turn`.
     pub(super) async fn push_commit(&self) -> Result<Option<bool>> {
-        let (pc, items) = {
+        let (pc, items, keys) = {
             let st = self.state.lock().await;
             if st.closed {
                 return Ok(None);
@@ -640,11 +642,17 @@ impl Shared {
                     }
                 }
             }
-            (pc, items)
+            // Shows the server this device is in the group now. Missing only if the
+            // commit was already merged, and then the server has it.
+            let keys = st.mls.epoch_keys(&pc.group).ok();
+            (pc, items, keys)
         };
         // With no member to send it to, the server can't order it against others.
         let sent = if pc.to.is_empty() || items.iter().any(|i| i.2 == pc.commit) {
-            self.delivery().send_sealed(&items).await
+            let keys = keys
+                .as_ref()
+                .map(|(now, next)| (now.as_slice(), next.as_slice()));
+            self.delivery().send_sealed(&items, keys).await
         } else {
             Err(CoreError::invalid_state(
                 "Sotto can't reach the other members of this group yet. Try again in a moment.",
